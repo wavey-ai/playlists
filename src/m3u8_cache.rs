@@ -1,4 +1,6 @@
-use crate::m3u8_manifest::{parse_seconds_us, M3u8Manifest, PartPosition};
+#[cfg(test)]
+use crate::m3u8_manifest::parse_seconds_us;
+use crate::m3u8_manifest::{M3u8Manifest, PartPosition};
 use crate::stream_registry::{ResolvedStream, StreamRegistry};
 use crate::{CacheError, Options};
 use arc_swap::ArcSwapOption;
@@ -36,6 +38,7 @@ const PART_LINE_BOUND_BYTES: usize = 160;
 /// The EXT-X-SKIP line a delta update adds.
 const SKIP_LINE_BOUND_BYTES: usize = 64;
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 struct MediaSegmentBlock {
     start: usize,
@@ -138,26 +141,26 @@ impl Variants {
 }
 
 /// One rendering of a playlist: the version of the stream it was made from,
-/// and its delta update, made by the first reader that asks for it.
+/// with its full text, compressed full playlist and compressed delta update
+/// each populated lazily by the first reader that asks for it.
 struct Rendered {
     generation: u64,
     version: u64,
-    text: Bytes,
-    full: Variants,
+    text: OnceLock<Bytes>,
+    full: OnceLock<Variants>,
     delta: OnceLock<Option<Variants>>,
 }
 
 impl Rendered {
     fn bytes(&self) -> usize {
+        let text = self.text.get().map_or(0, Bytes::len);
+        let full = self.full.get().map_or(0, Variants::bytes);
         let delta = self
             .delta
             .get()
             .and_then(Option::as_ref)
             .map_or(0, Variants::bytes);
-        self.text
-            .len()
-            .saturating_add(self.full.bytes())
-            .saturating_add(delta)
+        text.saturating_add(full).saturating_add(delta)
     }
 }
 
@@ -178,6 +181,7 @@ struct PlaylistSlot {
 /// What a reader needs to know of a slot without its lock: the generation,
 /// version and newest part, published together as a sequence lock. Written
 /// only under the slot lock, so there is one writer at a time.
+#[repr(align(64))]
 struct PublishedState {
     sequence: AtomicU64,
     generation: AtomicU64,
@@ -709,8 +713,9 @@ impl M3u8Cache {
     ) -> Result<Option<Bytes>, CacheError> {
         self.checked(handle, |state| {
             Ok(self
-                .fresh(handle, state, |rendered| rendered.text.clone())
-                .or_else(|| self.render(handle).map(|rendered| rendered.text.clone())))
+                .fresh(handle, state, |rendered| rendered.text.get().cloned())
+                .flatten()
+                .or_else(|| self.render_text(handle)))
         })
     }
 
@@ -826,8 +831,11 @@ impl M3u8Cache {
     }
 
     fn full(&self, handle: M3u8StreamHandle, state: StateSnapshot) -> Option<(Bytes, u64)> {
-        self.fresh(handle, state, |rendered| rendered.full.pick())
-            .or_else(|| self.render(handle).map(|rendered| rendered.full.pick()))
+        self.fresh(handle, state, |rendered| {
+            rendered.full.get().map(Variants::pick)
+        })
+        .flatten()
+        .or_else(|| self.render_full(handle))
     }
 
     fn delta(
@@ -846,64 +854,91 @@ impl M3u8Cache {
         {
             return Ok(delta);
         }
-        let Some(rendered) = self.render(handle) else {
-            return Ok(None);
-        };
-        if let Some(delta) = rendered.delta.get() {
-            return Ok(delta.as_ref().map(Variants::pick));
-        }
-        let _render = lock(&self.render_locks[handle.index()]);
-        if let Some(delta) = rendered.delta.get() {
-            return Ok(delta.as_ref().map(Variants::pick));
-        }
-        let text = std::str::from_utf8(&rendered.text).map_err(|_| {
-            CacheError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "playlist is not UTF-8",
-            ))
-        })?;
-        let delta = match playlist_delta_update(text) {
-            Some(delta) => Some(Variants::new(
-                Bytes::from(compress_data(delta.as_bytes())?),
-                xxh3_64(delta.as_bytes()),
-                self.latest_read_replica_count,
-            )),
-            None => None,
-        };
-        let delta = rendered.delta.get_or_init(|| delta);
-        Ok(delta.as_ref().map(Variants::pick))
-    }
-
-    /// The newest playlist of the handle's slot, rendered now if no reader
-    /// has rendered it since the last change. `None` before the first part,
-    /// or when the slot has been given to another stream.
-    fn render(&self, handle: M3u8StreamHandle) -> Option<Arc<Rendered>> {
         let index = handle.index();
         let generation = handle.generation();
-        let current = |slot: &PlaylistSlot| {
-            self.rendered[index].load_full().filter(|rendered| {
-                rendered.generation == slot.generation && rendered.version == slot.version
-            })
-        };
         let _render = lock(&self.render_locks[index]);
-        let (version, pieces) = {
+        let (version, existing, delta_pieces) = {
+            let slot = lock(&self.slots[index]);
+            if slot.generation != generation {
+                return Ok(None);
+            }
+            let existing = self.rendered[index].load_full().filter(|rendered| {
+                rendered.generation == slot.generation && rendered.version == slot.version
+            });
+            if let Some(rendered) = existing.as_ref() {
+                if let Some(delta) = rendered.delta.get() {
+                    return Ok(delta.as_ref().map(Variants::pick));
+                }
+            }
+            let Some(manifest) = slot.manifest.as_ref() else {
+                return Ok(None);
+            };
+            (slot.version, existing, manifest.delta_pieces())
+        };
+        let delta_variants = match delta_pieces {
+            Some(pieces) => {
+                let text = pieces.into_bytes();
+                let hash = xxh3_64(&text);
+                let gzip = Bytes::from(compress_data(&text)?);
+                Some(Variants::new(gzip, hash, self.latest_read_replica_count))
+            }
+            None => None,
+        };
+        if let Some(rendered) = existing {
+            let delta = rendered.delta.get_or_init(|| delta_variants);
+            return Ok(delta.as_ref().map(Variants::pick));
+        }
+        let rendered = Arc::new(Rendered {
+            generation,
+            version,
+            text: OnceLock::new(),
+            full: OnceLock::new(),
+            delta: OnceLock::from(delta_variants),
+        });
+        let result = rendered
+            .delta
+            .get()
+            .and_then(Option::as_ref)
+            .map(Variants::pick);
+        let previous = {
+            let slot = lock(&self.slots[index]);
+            (slot.generation == generation)
+                .then(|| self.rendered[index].swap(Some(Arc::clone(&rendered))))
+        };
+        drop(previous);
+        Ok(result)
+    }
+
+    /// The newest uncompressed playlist text of the handle's slot, rendered
+    /// now if no reader has rendered its text since the last change.
+    fn render_text(&self, handle: M3u8StreamHandle) -> Option<Bytes> {
+        let index = handle.index();
+        let generation = handle.generation();
+        let _render = lock(&self.render_locks[index]);
+        let (version, existing, pieces) = {
             let slot = lock(&self.slots[index]);
             if slot.generation != generation {
                 return None;
             }
-            if let Some(rendered) = current(&slot) {
-                return Some(rendered);
+            let existing = self.rendered[index].load_full().filter(|rendered| {
+                rendered.generation == slot.generation && rendered.version == slot.version
+            });
+            if let Some(rendered) = existing.as_ref() {
+                if let Some(text) = rendered.text.get() {
+                    return Some(text.clone());
+                }
             }
-            (slot.version, slot.manifest.as_ref()?.pieces())
+            (slot.version, existing, slot.manifest.as_ref()?.pieces())
         };
         let text = pieces.into_bytes();
-        let hash = xxh3_64(&text);
-        let gzip = Bytes::from(compress_data(&text).ok()?);
+        if let Some(rendered) = existing {
+            return Some(rendered.text.get_or_init(|| text).clone());
+        }
         let rendered = Arc::new(Rendered {
             generation,
             version,
-            full: Variants::new(gzip, hash, self.latest_read_replica_count),
-            text,
+            text: OnceLock::from(text.clone()),
+            full: OnceLock::new(),
             delta: OnceLock::new(),
         });
         let previous = {
@@ -912,7 +947,74 @@ impl M3u8Cache {
                 .then(|| self.rendered[index].swap(Some(Arc::clone(&rendered))))
         };
         drop(previous);
-        Some(rendered)
+        Some(text)
+    }
+
+    /// The newest compressed full playlist of the handle's slot, rendered now
+    /// if no reader has rendered it since the last change. `None` before the
+    /// first part, or when the slot has been given to another stream.
+    fn render_full(&self, handle: M3u8StreamHandle) -> Option<(Bytes, u64)> {
+        let index = handle.index();
+        let generation = handle.generation();
+        let _render = lock(&self.render_locks[index]);
+        let (version, existing, existing_text, pieces) = {
+            let slot = lock(&self.slots[index]);
+            if slot.generation != generation {
+                return None;
+            }
+            let existing = self.rendered[index].load_full().filter(|rendered| {
+                rendered.generation == slot.generation && rendered.version == slot.version
+            });
+            if let Some(rendered) = existing.as_ref() {
+                if let Some(full) = rendered.full.get() {
+                    return Some(full.pick());
+                }
+                if let Some(text) = rendered.text.get().cloned() {
+                    (slot.version, existing, Some(text), None)
+                } else {
+                    (
+                        slot.version,
+                        existing,
+                        None,
+                        Some(slot.manifest.as_ref()?.pieces()),
+                    )
+                }
+            } else {
+                (
+                    slot.version,
+                    None,
+                    None,
+                    Some(slot.manifest.as_ref()?.pieces()),
+                )
+            }
+        };
+        let text = match existing_text {
+            Some(text) => text,
+            None => pieces?.into_bytes(),
+        };
+        let hash = xxh3_64(&text);
+        let gzip = Bytes::from(compress_data(&text).ok()?);
+        let variants = Variants::new(gzip, hash, self.latest_read_replica_count);
+        if let Some(rendered) = existing {
+            let _ = rendered.text.get_or_init(|| text);
+            let full = rendered.full.get_or_init(|| variants);
+            return Some(full.pick());
+        }
+        let rendered = Arc::new(Rendered {
+            generation,
+            version,
+            text: OnceLock::from(text),
+            full: OnceLock::from(variants),
+            delta: OnceLock::new(),
+        });
+        let result = rendered.full.get().map(Variants::pick);
+        let previous = {
+            let slot = lock(&self.slots[index]);
+            (slot.generation == generation)
+                .then(|| self.rendered[index].swap(Some(Arc::clone(&rendered))))
+        };
+        drop(previous);
+        result
     }
 
     fn notify_update(&self, index: usize) {
@@ -985,6 +1087,7 @@ fn decompress_data(data: &[u8]) -> Result<String, CacheError> {
     Ok(decoded)
 }
 
+#[cfg(test)]
 fn playlist_delta_update(playlist: &str) -> Option<String> {
     if playlist.contains("#EXT-X-ENDLIST") || playlist.contains("#EXT-X-SKIP:") {
         return None;
@@ -1028,6 +1131,7 @@ fn playlist_delta_update(playlist: &str) -> Option<String> {
     Some(delta)
 }
 
+#[cfg(test)]
 fn parse_can_skip_until_us(playlist: &str) -> Option<u64> {
     playlist
         .lines()
@@ -1038,6 +1142,7 @@ fn parse_can_skip_until_us(playlist: &str) -> Option<u64> {
         .and_then(parse_duration_us)
 }
 
+#[cfg(test)]
 fn parse_media_timeline(lines: &[&str]) -> (Vec<MediaSegmentBlock>, usize, u64) {
     let mut blocks = Vec::new();
     let mut current_start = None;
@@ -1071,6 +1176,7 @@ fn parse_media_timeline(lines: &[&str]) -> (Vec<MediaSegmentBlock>, usize, u64) 
     (blocks, trailing_start, trailing_part_duration_us)
 }
 
+#[cfg(test)]
 fn is_segment_scoped_tag(line: &str) -> bool {
     line.starts_with("#EXT-X-BITRATE:")
         || line.starts_with("#EXT-X-BYTERANGE:")
@@ -1082,16 +1188,19 @@ fn is_segment_scoped_tag(line: &str) -> bool {
         || line.starts_with("#EXT-X-PROGRAM-DATE-TIME:")
 }
 
+#[cfg(test)]
 fn is_uri_line(line: &str) -> bool {
     !line.is_empty() && !line.starts_with('#')
 }
 
+#[cfg(test)]
 fn parse_extinf_duration_us(line: &str) -> Option<u64> {
     line.strip_prefix("#EXTINF:")
         .and_then(|value| value.split_once(',').map(|(duration, _)| duration))
         .and_then(parse_duration_us)
 }
 
+#[cfg(test)]
 fn parse_part_duration_us(line: &str) -> Option<u64> {
     line.strip_prefix("#EXT-X-PART:")
         .and_then(|attributes| parse_attribute_value(attributes, "DURATION"))
@@ -1100,6 +1209,7 @@ fn parse_part_duration_us(line: &str) -> Option<u64> {
 
 /// Decimal seconds as exact microseconds; a value in another notation (an
 /// exponent, say) through floating point.
+#[cfg(test)]
 fn parse_duration_us(value: &str) -> Option<u64> {
     parse_seconds_us(value).or_else(|| {
         value
@@ -1110,6 +1220,7 @@ fn parse_duration_us(value: &str) -> Option<u64> {
     })
 }
 
+#[cfg(test)]
 fn parse_attribute_value<'a>(attributes: &'a str, name: &str) -> Option<&'a str> {
     attributes.split(',').find_map(|attribute| {
         let (attribute_name, value) = attribute.split_once('=')?;
@@ -1117,6 +1228,7 @@ fn parse_attribute_value<'a>(attributes: &'a str, name: &str) -> Option<&'a str>
     })
 }
 
+#[cfg(test)]
 fn push_lines(output: &mut String, lines: &[&str]) {
     for line in lines {
         output.push_str(line);
@@ -1382,7 +1494,7 @@ mod tests {
         // Every replica holds the same bytes, in its own allocation.
         let rendered = rendered_of(&replicated, handle).unwrap();
         let replicas = [
-            &rendered.full,
+            rendered.full.get().unwrap(),
             rendered.delta.get().unwrap().as_ref().unwrap(),
         ];
         for variants in replicas {
@@ -2059,5 +2171,54 @@ mod tests {
         // The delta is kept for the version it was made from.
         let again = cache.last_delta(1).unwrap().unwrap().0;
         assert_eq!(decompress(&again), delta);
+    }
+
+    #[test]
+    fn structured_delta_matches_parsed_delta_and_skips_full_gzip() {
+        let options = Options {
+            target_duration_ms: 1_000,
+            ..Options::default()
+        };
+        let mut manifest = M3u8Manifest::new(options);
+        manifest.set_rendition_reports(vec![crate::m3u8_manifest::RenditionReport::new(
+            "../audio/stream.m3u8",
+        )
+        .with_last_msn(9)
+        .with_last_part(12)]);
+        for part in 0..3_800 {
+            manifest.push_part_us(2_500, part % 40 == 0, None, Some(40));
+            if part % 200 == 0 || part == 3_799 {
+                let full = manifest.m3u8();
+                let full_str = std::str::from_utf8(&full).unwrap();
+                let parsed = playlist_delta_update(full_str);
+                let structured = manifest
+                    .delta_pieces()
+                    .map(|pieces| String::from_utf8(pieces.into_bytes().to_vec()).unwrap());
+                assert_eq!(structured, parsed, "mismatch at part {part}");
+            }
+        }
+
+        // Delta-only read must not force full playlist text or gzip rendering.
+        let cache = M3u8Cache::new(one_second_segments(10));
+        for _ in 0..12 {
+            cache.add_part_us(1, 1_000_000, true, Some(40)).unwrap();
+        }
+        let handle = cache.resolve_stream(1).unwrap();
+        let (delta_gz, _) = cache.last_delta_for_handle(handle).unwrap().unwrap();
+        let rendered = rendered_of(&cache, handle).unwrap();
+        assert!(rendered.delta.get().is_some());
+        assert!(rendered.full.get().is_none());
+        assert!(rendered.text.get().is_none());
+        // Full read populates the same Rendered in place without discarding delta.
+        let (full_gz, _) = cache.last_for_handle(handle).unwrap().unwrap();
+        let full_str = decompress(&full_gz);
+        assert_eq!(
+            Some(decompress(&delta_gz)),
+            playlist_delta_update(&full_str)
+        );
+        let after = rendered_of(&cache, handle).unwrap();
+        assert!(Arc::ptr_eq(&rendered, &after));
+        assert!(after.full.get().is_some());
+        assert!(after.delta.get().is_some());
     }
 }

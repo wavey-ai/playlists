@@ -1,4 +1,5 @@
 use bytes::Bytes;
+use std::fmt::Write as _;
 use thiserror::Error;
 
 pub const LL_HLS_MULTIVARIANT_VERSION: u8 = 10;
@@ -233,40 +234,73 @@ impl MultivariantPlaylist {
     }
 
     pub fn render(&self) -> Bytes {
-        let mut playlist = format!("#EXTM3U\n#EXT-X-VERSION:{LL_HLS_MULTIVARIANT_VERSION}\n");
+        let mut capacity = 32;
         if let Some(content_steering) = &self.content_steering {
-            playlist.push_str(&format!(
+            capacity += 40 + content_steering.server_uri().len();
+            if let Some(pathway_id) = content_steering.initial_pathway() {
+                capacity += 15 + pathway_id.len();
+            }
+        }
+        for variant in &self.variants {
+            capacity += 48 + variant.uri().len();
+            if variant.average_bandwidth_bps().is_some() {
+                capacity += 36;
+            }
+            if let Some(codecs) = variant.codecs() {
+                capacity += 12 + codecs.len();
+            }
+            if variant.resolution().is_some() {
+                capacity += 24;
+            }
+            if variant.frame_rate_millihertz().is_some() {
+                capacity += 24;
+            }
+            if let Some(pathway_id) = variant.pathway_id() {
+                capacity += 15 + pathway_id.len();
+            }
+        }
+
+        let mut playlist = String::with_capacity(capacity);
+        let _ = writeln!(
+            playlist,
+            "#EXTM3U\n#EXT-X-VERSION:{LL_HLS_MULTIVARIANT_VERSION}"
+        );
+        if let Some(content_steering) = &self.content_steering {
+            let _ = write!(
+                playlist,
                 "#EXT-X-CONTENT-STEERING:SERVER-URI=\"{}\"",
                 content_steering.server_uri()
-            ));
+            );
             if let Some(pathway_id) = content_steering.initial_pathway() {
-                playlist.push_str(&format!(",PATHWAY-ID=\"{pathway_id}\""));
+                let _ = write!(playlist, ",PATHWAY-ID=\"{pathway_id}\"");
             }
             playlist.push('\n');
         }
         for variant in &self.variants {
-            playlist.push_str(&format!(
+            let _ = write!(
+                playlist,
                 "#EXT-X-STREAM-INF:BANDWIDTH={}",
                 variant.bandwidth_bps
-            ));
+            );
             if let Some(average_bandwidth_bps) = variant.average_bandwidth_bps() {
-                playlist.push_str(&format!(",AVERAGE-BANDWIDTH={average_bandwidth_bps}"));
+                let _ = write!(playlist, ",AVERAGE-BANDWIDTH={average_bandwidth_bps}");
             }
             if let Some(codecs) = variant.codecs() {
-                playlist.push_str(&format!(",CODECS=\"{codecs}\""));
+                let _ = write!(playlist, ",CODECS=\"{codecs}\"");
             }
             if let Some((width, height)) = variant.resolution() {
-                playlist.push_str(&format!(",RESOLUTION={width}x{height}"));
+                let _ = write!(playlist, ",RESOLUTION={width}x{height}");
             }
             if let Some(frame_rate_millihertz) = variant.frame_rate_millihertz() {
-                playlist.push_str(&format!(
+                let _ = write!(
+                    playlist,
                     ",FRAME-RATE={}.{:03}",
                     frame_rate_millihertz / 1_000,
                     frame_rate_millihertz % 1_000
-                ));
+                );
             }
             if let Some(pathway_id) = variant.pathway_id() {
-                playlist.push_str(&format!(",PATHWAY-ID=\"{pathway_id}\""));
+                let _ = write!(playlist, ",PATHWAY-ID=\"{pathway_id}\"");
             }
             playlist.push('\n');
             playlist.push_str(variant.uri());

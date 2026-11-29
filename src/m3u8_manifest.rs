@@ -19,6 +19,7 @@ const OPEN_SEGMENT_TAG_BYTES: usize = 160;
 const CAN_SKIP_TARGET_DURATIONS: u64 = 6;
 const MEDIA_SEQUENCE_TAG: &str = "#EXT-X-MEDIA-SEQUENCE:";
 const MAP_LINE: &str = "\n#EXT-X-MAP:URI=\"init.mp4\"\n";
+const SKIP_TAG_PREFIX: &str = "\n#EXT-X-SKIP:SKIPPED-SEGMENTS=";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MediaByteRange {
@@ -115,6 +116,10 @@ struct OpenSegment {
 
 impl OpenSegment {
     fn new(id: u32, start_us: u64) -> Self {
+        Self::with_part_lines_capacity(id, start_us, 0)
+    }
+
+    fn with_part_lines_capacity(id: u32, start_us: u64, capacity: usize) -> Self {
         Self {
             id,
             start_us,
@@ -125,7 +130,7 @@ impl OpenSegment {
             ranged: true,
             range_start: 0,
             range_end: 0,
-            part_lines: String::new(),
+            part_lines: String::with_capacity(capacity),
         }
     }
 
@@ -172,6 +177,9 @@ pub struct RenderedPieces {
     head: Arc<str>,
     /// EXT-X-MEDIA-SEQUENCE, written straight into the playlist.
     media_sequence: u32,
+    /// Present for a delta update (`#EXT-X-SKIP:SKIPPED-SEGMENTS=N`); absent
+    /// for a full playlist (which carries `#EXT-X-MAP:URI="init.mp4"`).
+    skipped_segments: Option<usize>,
     segments: Vec<Arc<str>>,
     tail: String,
 }
@@ -179,10 +187,14 @@ pub struct RenderedPieces {
 impl RenderedPieces {
     /// The exact length of the playlist in bytes.
     pub fn len(&self) -> usize {
+        let separator_len = match self.skipped_segments {
+            Some(skipped) => SKIP_TAG_PREFIX.len() + decimal_digits_usize(skipped) + 1,
+            None => MAP_LINE.len(),
+        };
         self.head.len()
             + MEDIA_SEQUENCE_TAG.len()
             + decimal_digits(self.media_sequence)
-            + MAP_LINE.len()
+            + separator_len
             + self
                 .segments
                 .iter()
@@ -202,7 +214,13 @@ impl RenderedPieces {
         text.push_str(&self.head);
         text.push_str(MEDIA_SEQUENCE_TAG);
         let _ = write!(text, "{}", self.media_sequence);
-        text.push_str(MAP_LINE);
+        match self.skipped_segments {
+            Some(skipped) => {
+                text.push_str(SKIP_TAG_PREFIX);
+                let _ = writeln!(text, "{skipped}");
+            }
+            None => text.push_str(MAP_LINE),
+        }
         for segment in &self.segments {
             text.push_str(segment);
         }
@@ -308,7 +326,11 @@ impl M3u8Manifest {
     fn close_segment(&mut self) {
         let next_id = self.open.id.wrapping_add(1);
         let next_start = self.end_us();
-        let open = std::mem::replace(&mut self.open, OpenSegment::new(next_id, next_start));
+        let next_capacity = self.open.part_lines.capacity();
+        let open = std::mem::replace(
+            &mut self.open,
+            OpenSegment::with_part_lines_capacity(next_id, next_start, next_capacity),
+        );
         let limit = self.retained_segment_limit();
         if limit == 0 {
             return;
@@ -418,28 +440,7 @@ impl M3u8Manifest {
         self.push_part_us(duration_us, key, None, Some(byte_len as u64))
     }
 
-    /// The playlist as it is now.
-    pub fn m3u8(&self) -> Bytes {
-        self.pieces().into_bytes()
-    }
-
-    /// The playlist in pieces that share the retained text. Cheap: put it
-    /// together with [`RenderedPieces::into_bytes`] outside any lock.
-    pub fn pieces(&self) -> RenderedPieces {
-        let end_us = self.end_us();
-        let len = self.closed.len();
-        let mut segments = Vec::with_capacity(len);
-        let mut retained_us = self.open.duration_us;
-        for (position, segment) in self.closed.iter().enumerate() {
-            let age = len - position;
-            let text = match &segment.parted {
-                Some(parted) if self.carries_parts(age, segment.start_us, end_us) => parted,
-                _ => &segment.plain,
-            };
-            segments.push(Arc::clone(text));
-            retained_us += segment.duration_us;
-        }
-
+    fn render_tail(&self) -> String {
         let mut tail = String::with_capacity(
             self.open.part_lines.len() + self.rendition_report_lines.len() + OPEN_SEGMENT_TAG_BYTES,
         );
@@ -462,6 +463,38 @@ impl M3u8Manifest {
             }
         }
         tail.push_str(&self.rendition_report_lines);
+        tail
+    }
+
+    /// The playlist as it is now.
+    pub fn m3u8(&self) -> Bytes {
+        self.pieces().into_bytes()
+    }
+
+    /// The delta update (EXT-X-SKIP) of the playlist as it is now, when the
+    /// retained window exceeds `CAN-SKIP-UNTIL`.
+    pub fn delta_m3u8(&self) -> Option<Bytes> {
+        self.delta_pieces().map(RenderedPieces::into_bytes)
+    }
+
+    /// The playlist in pieces that share the retained text. Cheap: put it
+    /// together with [`RenderedPieces::into_bytes`] outside any lock.
+    pub fn pieces(&self) -> RenderedPieces {
+        let end_us = self.end_us();
+        let len = self.closed.len();
+        let mut segments = Vec::with_capacity(len);
+        let mut retained_us = self.open.duration_us;
+        for (position, segment) in self.closed.iter().enumerate() {
+            let age = len - position;
+            let text = match &segment.parted {
+                Some(parted) if self.carries_parts(age, segment.start_us, end_us) => parted,
+                _ => &segment.plain,
+            };
+            segments.push(Arc::clone(text));
+            retained_us = retained_us.saturating_add(segment.duration_us);
+        }
+
+        let tail = self.render_tail();
 
         let can_skip_until_us = self.target_duration_us() * CAN_SKIP_TARGET_DURATIONS;
         let can_skip = self
@@ -481,9 +514,60 @@ impl M3u8Manifest {
         RenderedPieces {
             head: Arc::clone(head),
             media_sequence,
+            skipped_segments: None,
             segments,
             tail,
         }
+    }
+
+    /// The delta update (EXT-X-SKIP) of the playlist in pieces, computed
+    /// directly from segment durations in `O(segments)` without rendering or
+    /// parsing the full playlist text. Returns `None` when `CAN-SKIP-UNTIL`
+    /// is not advertised (the window cannot skip any segment).
+    pub fn delta_pieces(&self) -> Option<RenderedPieces> {
+        let first = self.closed.front()?;
+        let can_skip_until_us = self.target_duration_us() * CAN_SKIP_TARGET_DURATIONS;
+        let retained_us = self
+            .closed
+            .iter()
+            .map(|segment| segment.duration_us)
+            .fold(self.open.duration_us, u64::saturating_add);
+        if retained_us.saturating_sub(first.duration_us) <= can_skip_until_us {
+            return None;
+        }
+
+        let mut skipped_segments = 0_usize;
+        let mut elapsed_us = 0_u64;
+        for segment in &self.closed {
+            elapsed_us = elapsed_us.saturating_add(segment.duration_us);
+            if retained_us.saturating_sub(elapsed_us) > can_skip_until_us {
+                skipped_segments += 1;
+            } else {
+                break;
+            }
+        }
+
+        let end_us = self.end_us();
+        let len = self.closed.len();
+        let mut segments = Vec::with_capacity(len.saturating_sub(skipped_segments));
+        for position in skipped_segments..len {
+            let segment = &self.closed[position];
+            let age = len - position;
+            let text = match &segment.parted {
+                Some(parted) if self.carries_parts(age, segment.start_us, end_us) => parted,
+                _ => &segment.plain,
+            };
+            segments.push(Arc::clone(text));
+        }
+
+        let tail = self.render_tail();
+        Some(RenderedPieces {
+            head: Arc::clone(&self.head_with_skip),
+            media_sequence: first.id,
+            skipped_segments: Some(skipped_segments),
+            segments,
+            tail,
+        })
     }
 }
 
@@ -510,6 +594,12 @@ fn render_head(options: &Options, can_skip: bool) -> Arc<str> {
 }
 
 fn decimal_digits(value: u32) -> usize {
+    value
+        .checked_ilog10()
+        .map_or(1, |digits| digits as usize + 1)
+}
+
+fn decimal_digits_usize(value: usize) -> usize {
     value
         .checked_ilog10()
         .map_or(1, |digits| digits as usize + 1)

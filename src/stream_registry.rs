@@ -1,6 +1,7 @@
+use arc_swap::ArcSwap;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -32,6 +33,7 @@ struct Owner {
     generation: u64,
 }
 
+#[repr(align(64))]
 struct OwnerCell {
     accepting: AtomicBool,
     published_stream_id: AtomicU64,
@@ -83,11 +85,12 @@ impl Lifecycle {
 ///
 /// Map entries contain both the physical index and its generation. A resolve
 /// operation therefore cannot combine an old stream ID with a new generation.
-/// Repeated handle operations validate against per-index owner state and do
-/// not acquire the global map lock.
+/// Lookups read a lock-free snapshot (`ArcSwap`), and writers serialize
+/// copy-on-write updates under `lifecycle`. Repeated handle operations
+/// validate against per-index owner state without touching the map.
 pub(crate) struct StreamRegistry {
     registry_id: u64,
-    mappings: RwLock<HashMap<u64, ResolvedStream>>,
+    mappings: ArcSwap<HashMap<u64, ResolvedStream>>,
     owners: Vec<OwnerCell>,
     lifecycle: Mutex<Lifecycle>,
 }
@@ -102,7 +105,7 @@ impl StreamRegistry {
 
         Self {
             registry_id,
-            mappings: RwLock::new(HashMap::with_capacity(capacity)),
+            mappings: ArcSwap::from_pointee(HashMap::with_capacity(capacity)),
             owners: (0..capacity)
                 .map(|_| OwnerCell {
                     accepting: AtomicBool::new(false),
@@ -119,13 +122,21 @@ impl StreamRegistry {
     }
 
     pub(crate) fn resolve(&self, stream_id: u64) -> Option<ResolvedStream> {
-        let resolved = self
-            .mappings
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&stream_id)
-            .copied()?;
+        let resolved = self.mappings.load().get(&stream_id).copied()?;
         self.is_current_fast(resolved).then_some(resolved)
+    }
+
+    /// Replace the forward mapping snapshot. The caller holds `self.lifecycle`,
+    /// so all copy-on-write updates are serialized.
+    fn update_mappings(
+        &self,
+        _lifecycle: &mut Lifecycle,
+        mutate: impl FnOnce(&mut HashMap<u64, ResolvedStream>),
+    ) {
+        let current = self.mappings.load();
+        let mut next = (**current).clone();
+        mutate(&mut next);
+        self.mappings.store(Arc::new(next));
     }
 
     pub(crate) fn resolve_or_create(
@@ -159,18 +170,6 @@ impl StreamRegistry {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .stream_id;
-        if let Some(previous_stream_id) = previous_stream_id {
-            let mut mappings = self
-                .mappings
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if mappings
-                .get(&previous_stream_id)
-                .is_some_and(|entry| entry.index == index)
-            {
-                mappings.remove(&previous_stream_id);
-            }
-        }
 
         let mut owner = cell
             .owner
@@ -192,10 +191,17 @@ impl StreamRegistry {
         cell.published_generation
             .store(owner.generation, Ordering::Release);
         cell.accepting.store(true, Ordering::Release);
-        self.mappings
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(stream_id, resolved);
+        self.update_mappings(&mut lifecycle, |mappings| {
+            if let Some(previous_stream_id) = previous_stream_id {
+                if mappings
+                    .get(&previous_stream_id)
+                    .is_some_and(|entry| entry.index == index)
+                {
+                    mappings.remove(&previous_stream_id);
+                }
+            }
+            mappings.insert(stream_id, resolved);
+        });
         resolved
     }
 
@@ -210,11 +216,10 @@ impl StreamRegistry {
             .lifecycle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let resolved = self
-            .mappings
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&stream_id)?;
+        let resolved = self.mappings.load().get(&stream_id).copied()?;
+        self.update_mappings(&mut lifecycle, |mappings| {
+            mappings.remove(&stream_id);
+        });
 
         let cell = &self.owners[resolved.index];
         // Ownership only changes under the lifecycle lock, so this check
@@ -260,15 +265,20 @@ impl StreamRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .stream_id;
         if let Some(previous_stream_id) = previous_stream_id {
-            let mut mappings = self
+            if self
                 .mappings
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if mappings
+                .load()
                 .get(&previous_stream_id)
                 .is_some_and(|entry| entry.index == index)
             {
-                mappings.remove(&previous_stream_id);
+                self.update_mappings(&mut lifecycle, |mappings| {
+                    if mappings
+                        .get(&previous_stream_id)
+                        .is_some_and(|entry| entry.index == index)
+                    {
+                        mappings.remove(&previous_stream_id);
+                    }
+                });
             }
         }
 
@@ -383,8 +393,7 @@ impl StreamRegistry {
 
     pub(crate) fn streams(&self) -> Vec<ResolvedStream> {
         self.mappings
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .load()
             .values()
             .copied()
             .filter(|resolved| self.is_current_fast(*resolved))
