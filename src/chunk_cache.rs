@@ -2,7 +2,7 @@ use crate::stream_registry::{ResolvedStream, StreamRegistry};
 use crate::{CacheError, Options};
 use bytes::Bytes;
 use std::collections::HashMap;
-use std::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock, Weak};
 use tokio::sync::{Notify, RwLock};
 use xxhash_rust::xxh3::xxh3_64;
@@ -14,7 +14,22 @@ const EXACT_PART_WAITER_SHARDS: usize = 64;
 const MAX_EXACT_PART_WAITERS_PER_SHARD: usize =
     MAX_EXACT_PART_WAITERS.div_ceil(EXACT_PART_WAITER_SHARDS);
 
-type ExactPartWaiterShard = StdMutex<HashMap<(u64, usize), Weak<Notify>>>;
+#[repr(align(64))]
+struct ExactPartWaiterShard {
+    waiters: StdMutex<HashMap<(u64, usize), Weak<Notify>>>,
+    /// Number of retained keys in `waiters`; lets `notify_exact_part_waiters`
+    /// skip the shard mutex completely when no waiters are registered.
+    count: AtomicUsize,
+}
+
+impl ExactPartWaiterShard {
+    fn new() -> Self {
+        Self {
+            waiters: StdMutex::new(HashMap::new()),
+            count: AtomicUsize::new(0),
+        }
+    }
+}
 
 /// Cache-owned identity for one logical chunk stream.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -121,17 +136,18 @@ struct ChunkSlot {
     bytes: Bytes,
 }
 
-/// A lock-free mirror of a slot's identity and the time it was written.
+/// A lock-free mirror of a slot's identity, write time, and mesh provenance.
 ///
-/// Written only under the slot's write lock, in the order: id = EMPTY, time,
-/// generation, id. A reader loads id and generation, then the time, then id
-/// and generation again, and trusts the time only if both loads match. The
-/// time is therefore readable without a lock, before any reader woken by the
-/// write runs.
+/// Written only under the slot's write lock, in the order: id = EMPTY,
+/// metadata (time, remote, generation), id. A reader loads id and generation,
+/// then the metadata, then id and generation again, and trusts the metadata
+/// only if both loads match. The metadata is therefore readable without a
+/// lock, before any reader woken by the write runs.
 struct SlotTag {
     id: AtomicUsize,
     generation: AtomicU64,
     written_us: AtomicU64,
+    remote: AtomicBool,
 }
 
 impl SlotTag {
@@ -140,19 +156,22 @@ impl SlotTag {
             id: AtomicUsize::new(EMPTY_ID),
             generation: AtomicU64::new(0),
             written_us: AtomicU64::new(0),
+            remote: AtomicBool::new(false),
         }
     }
 
-    fn store(&self, id: usize, generation: u64, written_us: u64) {
-        self.id.store(EMPTY_ID, Ordering::Relaxed);
-        self.written_us.store(written_us, Ordering::Release);
-        self.generation.store(generation, Ordering::Release);
+    fn store(&self, id: usize, generation: u64, written_us: u64, remote: bool) {
+        self.id.store(EMPTY_ID, Ordering::Release);
+        self.written_us.store(written_us, Ordering::Relaxed);
+        self.remote.store(remote, Ordering::Relaxed);
+        self.generation.store(generation, Ordering::Relaxed);
         self.id.store(id, Ordering::Release);
     }
 
     fn clear(&self) {
-        self.id.store(EMPTY_ID, Ordering::Relaxed);
-        self.written_us.store(0, Ordering::Release);
+        self.id.store(EMPTY_ID, Ordering::Release);
+        self.written_us.store(0, Ordering::Relaxed);
+        self.remote.store(false, Ordering::Release);
     }
 
     fn holds(&self, id: usize, generation: u64) -> bool {
@@ -160,11 +179,22 @@ impl SlotTag {
             && self.id.load(Ordering::Acquire) == id
             && self.generation.load(Ordering::Acquire) == generation
     }
+
+    #[cfg_attr(not(feature = "mesh"), allow(dead_code))]
+    fn is_remote(&self, id: usize, generation: u64) -> bool {
+        if !self.holds(id, generation) {
+            return false;
+        }
+        let remote = self.remote.load(Ordering::Acquire);
+        fence(Ordering::Acquire);
+        remote && self.holds(id, generation)
+    }
 }
 
 /// Per-index publication state. Writers change it only while they hold the
 /// registry's owner read lock for the index, and a reset only under its
 /// owner write lock, so a value never crosses a generation.
+#[repr(align(64))]
 struct StreamState {
     /// The published watermark, or `EMPTY_ID`.
     last: AtomicUsize,
@@ -312,7 +342,7 @@ impl ChunkCache {
                 .map(|_| Arc::new(Notify::new()))
                 .collect(),
             exact_part_waiters: (0..EXACT_PART_WAITER_SHARDS)
-                .map(|_| StdMutex::new(HashMap::new()))
+                .map(|_| ExactPartWaiterShard::new())
                 .collect(),
             published: Notify::new(),
             publication_sets: StdRwLock::new(Vec::new()),
@@ -437,7 +467,7 @@ impl ChunkCache {
         id: usize,
         data_bytes: Bytes,
     ) -> Result<(), &'static str> {
-        self.write_for_handle(handle, id, data_bytes, OlderId::Reject)
+        self.write_for_handle(handle, id, data_bytes, OlderId::Reject, false)
             .await
     }
 
@@ -446,16 +476,50 @@ impl ChunkCache {
     /// Generation-checked against local reuse of the index like
     /// [`Self::add_for_handle`], but an older id replaces a newer one of the
     /// same generation: a restarted origin numbers its parts from the start
-    /// again, and the wire carries no generation.
+    /// again, and the wire carries no generation. When `mark_remote` is true,
+    /// the slot tag records mesh provenance atomically before the watermark
+    /// advances or any waiter is woken.
     #[cfg_attr(not(feature = "mesh"), allow(dead_code))]
     pub(crate) async fn add_remote_for_handle(
         &self,
         handle: StreamHandle,
         id: usize,
         data_bytes: Bytes,
+        mark_remote: bool,
     ) -> Result<(), &'static str> {
-        self.write_for_handle(handle, id, data_bytes, OlderId::Replace)
+        self.write_for_handle(handle, id, data_bytes, OlderId::Replace, mark_remote)
             .await
+    }
+
+    /// Whether the retained slot `(handle, id)` was written from a mesh peer.
+    /// Lock-free and generation-checked.
+    #[cfg_attr(not(feature = "mesh"), allow(dead_code))]
+    pub(crate) fn is_remote_for_handle(&self, handle: StreamHandle, id: usize) -> bool {
+        if !self.registry.is_current_fast(handle.0) {
+            return false;
+        }
+        let Some(idx) = self.offset(handle.index(), id) else {
+            return false;
+        };
+        self.slot_tags[idx].is_remote(id, handle.generation())
+    }
+
+    /// Count retained slots across all live streams currently marked as remote.
+    #[cfg_attr(not(feature = "mesh"), allow(dead_code))]
+    pub(crate) fn remote_slot_count(&self) -> usize {
+        let mut count = 0_usize;
+        for handle in self.stream_handles() {
+            let Some(last) = self.last_for_handle(handle) else {
+                continue;
+            };
+            let start = self.retained_start(last);
+            for id in start..=last {
+                if self.is_remote_for_handle(handle, id) {
+                    count += 1;
+                }
+            }
+        }
+        count
     }
 
     async fn write_for_handle(
@@ -464,9 +528,10 @@ impl ChunkCache {
         id: usize,
         data_bytes: Bytes,
         older: OlderId,
+        mark_remote: bool,
     ) -> Result<(), &'static str> {
         let advanced = self
-            .add_slot_for_handle(handle, id, data_bytes, older)
+            .add_slot_for_handle(handle, id, data_bytes, older, mark_remote)
             .await?;
         if advanced {
             self.signal_publication(handle.index());
@@ -585,27 +650,42 @@ impl ChunkCache {
     /// shard is full.
     pub fn exact_part_waiter(&self, stream_id: u64, id: usize) -> Option<Arc<Notify>> {
         let key = (stream_id, id);
-        let mut waiters = self
+        let shard = self
             .exact_part_waiters
-            .get(Self::exact_part_waiter_shard(stream_id, id))?
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(waiter) = waiters.get(&key).and_then(Weak::upgrade) {
-            return Some(waiter);
+            .get(Self::exact_part_waiter_shard(stream_id, id))?;
+        let waiter = {
+            let mut waiters = shard
+                .waiters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(waiter) = waiters.get(&key).and_then(Weak::upgrade) {
+                Some(waiter)
+            } else {
+                // A cancelled request leaves only a dead Weak at this key. Replacing it
+                // is O(1); sweeping the shard on every 5 ms registration made live-tail
+                // work quadratic in the number of concurrent waiters.
+                waiters.remove(&key);
+                if waiters.len() >= MAX_EXACT_PART_WAITERS_PER_SHARD {
+                    waiters.retain(|_, waiter| waiter.strong_count() > 0);
+                }
+                if waiters.len() >= MAX_EXACT_PART_WAITERS_PER_SHARD {
+                    shard.count.store(waiters.len(), Ordering::Release);
+                    None
+                } else {
+                    let waiter = Arc::new(Notify::new());
+                    waiters.insert(key, Arc::downgrade(&waiter));
+                    shard.count.store(waiters.len(), Ordering::Release);
+                    Some(waiter)
+                }
+            }
+        };
+        if waiter.is_some() {
+            // Pairs with the SeqCst fence in `notify_exact_part_waiters` so
+            // the caller's subsequent cache recheck cannot miss a concurrent
+            // write whose notifier observed count == 0.
+            fence(Ordering::SeqCst);
         }
-        // A cancelled request leaves only a dead Weak at this key. Replacing it
-        // is O(1); sweeping the shard on every 5 ms registration made live-tail
-        // work quadratic in the number of concurrent waiters.
-        waiters.remove(&key);
-        if waiters.len() >= MAX_EXACT_PART_WAITERS_PER_SHARD {
-            waiters.retain(|_, waiter| waiter.strong_count() > 0);
-        }
-        if waiters.len() >= MAX_EXACT_PART_WAITERS_PER_SHARD {
-            return None;
-        }
-        let waiter = Arc::new(Notify::new());
-        waiters.insert(key, Arc::downgrade(&waiter));
-        Some(waiter)
+        waiter
     }
 
     /// Snapshot exact-part waiter occupancy without retaining any waiter.
@@ -618,6 +698,7 @@ impl ChunkCache {
         let mut active_registrations = 0_usize;
         for shard in &self.exact_part_waiters {
             let waiters = shard
+                .waiters
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             retained_keys = retained_keys.saturating_add(waiters.len());
@@ -671,14 +752,24 @@ impl ChunkCache {
     }
 
     fn notify_exact_part_waiters(&self, stream_id: u64, id: usize) {
-        let waiter = self
+        let shard = self
             .exact_part_waiters
             .get(Self::exact_part_waiter_shard(stream_id, id))
-            .expect("exact-part waiter shard index must be in bounds")
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&(stream_id, id))
-            .and_then(|waiter| waiter.upgrade());
+            .expect("exact-part waiter shard index must be in bounds");
+        // Pairs with the SeqCst fence in `exact_part_waiter`.
+        fence(Ordering::SeqCst);
+        if shard.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let waiter = {
+            let mut waiters = shard
+                .waiters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let waiter = waiters.remove(&(stream_id, id)).and_then(|w| w.upgrade());
+            shard.count.store(waiters.len(), Ordering::Release);
+            waiter
+        };
         if let Some(waiter) = waiter {
             waiter.notify_waiters();
         }
@@ -978,7 +1069,7 @@ impl ChunkCache {
                 if slot.generation == generation && slot.id.is_some_and(|stored| stored > id) {
                     return Err("Chunk id already evicted");
                 }
-                self.store_slot(idx, &mut slot, id, generation, hash, data);
+                self.store_slot(idx, &mut slot, id, generation, hash, data, false);
                 self.stream_states[stream_idx].bump_version();
                 Ok(())
             })
@@ -1046,7 +1137,7 @@ impl ChunkCache {
                 if slot.generation == generation && slot.id.is_some_and(|stored| stored > id) {
                     return Err("Chunk id already evicted");
                 }
-                self.store_slot(idx, &mut slot, id, generation, hash, data_bytes);
+                self.store_slot(idx, &mut slot, id, generation, hash, data_bytes, false);
                 Ok(self.update_state_after_slot(stream_idx, id, true, true))
             })
             .ok_or("Stream index changed")??;
@@ -1240,8 +1331,10 @@ impl ChunkCache {
             .ok_or("Initialization payload exceeds configured limit")
     }
 
-    /// Write a slot under its lock: the tag (and its time) first, then the
-    /// payload. Readers are woken by the caller after the lock is dropped.
+    /// Write a slot under its lock: the tag (and its time/provenance) first,
+    /// then the payload. Readers are woken by the caller after the lock is
+    /// dropped.
+    #[allow(clippy::too_many_arguments)]
     fn store_slot(
         &self,
         idx: usize,
@@ -1250,8 +1343,9 @@ impl ChunkCache {
         generation: u64,
         hash: u64,
         bytes: Bytes,
+        remote: bool,
     ) {
-        self.slot_tags[idx].store(id, generation, unix_micros());
+        self.slot_tags[idx].store(id, generation, unix_micros(), remote);
         slot.id = Some(id);
         slot.generation = generation;
         slot.hash = hash;
@@ -1272,6 +1366,7 @@ impl ChunkCache {
         id: usize,
         data: Bytes,
         older: OlderId,
+        mark_remote: bool,
     ) -> Result<bool, &'static str> {
         self.validate_payload(&data)?;
         let idx = self.slot_index(handle.index(), id)?;
@@ -1285,7 +1380,15 @@ impl ChunkCache {
                 {
                     return Err("Chunk id already evicted");
                 }
-                self.store_slot(idx, &mut slot, id, handle.generation(), hash, data);
+                self.store_slot(
+                    idx,
+                    &mut slot,
+                    id,
+                    handle.generation(),
+                    hash,
+                    data,
+                    mark_remote,
+                );
                 Ok(self.update_state_after_slot(handle.index(), id, true, true))
             })
             .ok_or("Stale stream handle")?
@@ -1302,11 +1405,56 @@ impl ChunkCache {
         self.validate_payload(&data)?;
         let idx = self.slot_index(handle.index(), id)?;
         let hash = xxh3_64(&data);
+
+        // Fast-path duplicate/conflict check: avoid taking an exclusive slot
+        // write lock when the slot already holds `(id, generation)` (common on
+        // dual-relay distributors where every part arrives twice).
+        if !self.registry.is_current_fast(handle.0) {
+            return Err("Stale stream handle");
+        }
+        if self.slot_tags[idx].holds(id, handle.generation()) {
+            let slot = if let Ok(slot) = self.buffer[idx].try_read() {
+                slot
+            } else {
+                self.buffer[idx].read().await
+            };
+            if slot.id == Some(id) && slot.generation == handle.generation() {
+                let result = if slot.hash == hash && slot.bytes == data {
+                    PutIfAbsentResult::AlreadyPresent
+                } else {
+                    PutIfAbsentResult::HashConflict
+                };
+                drop(slot);
+                if publish && result == PutIfAbsentResult::AlreadyPresent {
+                    let state = &self.stream_states[handle.index()];
+                    let covered = state.last().is_some_and(|last| last >= id)
+                        && state.next_id.load(Ordering::Acquire) > id;
+                    if covered {
+                        if !self.registry.is_current_fast(handle.0) {
+                            return Err("Stale stream handle");
+                        }
+                        return Ok((result, false));
+                    }
+                    let advanced = self
+                        .registry
+                        .with_validated(handle.0, || {
+                            self.update_state_after_slot(handle.index(), id, false, true)
+                        })
+                        .ok_or("Stale stream handle")?;
+                    return Ok((result, advanced));
+                }
+                if !self.registry.is_current_fast(handle.0) {
+                    return Err("Stale stream handle");
+                }
+                return Ok((result, false));
+            }
+        }
+
         let mut slot = self.buffer[idx].write().await;
         self.registry
             .with_validated(handle.0, || {
                 let result = if slot.id == Some(id) && slot.generation == handle.generation() {
-                    if slot.bytes == data {
+                    if slot.hash == hash && slot.bytes == data {
                         PutIfAbsentResult::AlreadyPresent
                     } else {
                         PutIfAbsentResult::HashConflict
@@ -1316,7 +1464,7 @@ impl ChunkCache {
                 {
                     PutIfAbsentResult::Superseded
                 } else {
-                    self.store_slot(idx, &mut slot, id, handle.generation(), hash, data);
+                    self.store_slot(idx, &mut slot, id, handle.generation(), hash, data, false);
                     PutIfAbsentResult::Inserted
                 };
                 let inserted = result == PutIfAbsentResult::Inserted;
@@ -1491,7 +1639,10 @@ mod tests {
         assert!(Arc::ptr_eq(&replacement, &duplicate_replacement));
 
         let shard = ChunkCache::exact_part_waiter_shard(78, 12);
-        assert_eq!(cache.exact_part_waiters[shard].lock().unwrap().len(), 1);
+        assert_eq!(
+            cache.exact_part_waiters[shard].waiters.lock().unwrap().len(),
+            1
+        );
         assert_eq!(
             cache.exact_part_waiter_stats(),
             ExactPartWaiterStats {
@@ -1725,7 +1876,7 @@ mod tests {
         );
         assert_eq!(
             cache
-                .add_remote_for_handle(old, 0, Bytes::from_static(b"stale"))
+                .add_remote_for_handle(old, 0, Bytes::from_static(b"stale"), true)
                 .await,
             Err("Stale stream handle")
         );
@@ -1783,7 +1934,7 @@ mod tests {
         let handle = cache.resolve_or_create_stream(13).await;
         for id in 0..8 {
             cache
-                .add_remote_for_handle(handle, id, Bytes::from(format!("old-{id}")))
+                .add_remote_for_handle(handle, id, Bytes::from(format!("old-{id}")), true)
                 .await
                 .unwrap();
         }
@@ -1798,7 +1949,7 @@ mod tests {
         tokio::pin!(notified);
         notified.as_mut().enable();
         cache
-            .add_remote_for_handle(handle, 1, Bytes::from_static(b"restarted-1"))
+            .add_remote_for_handle(handle, 1, Bytes::from_static(b"restarted-1"), true)
             .await
             .unwrap();
         assert!(
@@ -3020,5 +3171,106 @@ mod tests {
                 "{len}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn duplicate_and_conflict_puts_do_not_acquire_slot_write_lock() {
+        let cache = ChunkCache::new(Options {
+            num_playlists: 1,
+            max_segments: 1,
+            max_parts_per_segment: 4,
+            ..Options::default()
+        });
+        let handle = cache.resolve_or_create_stream(55).await;
+        assert_eq!(
+            cache
+                .put_if_absent_for_handle(handle, 0, Bytes::from_static(b"payload-0"))
+                .await
+                .unwrap(),
+            PutIfAbsentResult::Inserted
+        );
+
+        // Hold a shared read lock on the physical slot: if the duplicate or
+        // conflict path attempted to acquire a write lock, this would deadlock.
+        let idx = cache.offset(handle.index(), 0).unwrap();
+        let _read_guard = cache.buffer[idx].read().await;
+
+        assert_eq!(
+            timeout(
+                Duration::from_millis(200),
+                cache.put_if_absent_for_handle(handle, 0, Bytes::from_static(b"payload-0")),
+            )
+            .await
+            .expect("duplicate put must not block on write lock")
+            .unwrap(),
+            PutIfAbsentResult::AlreadyPresent
+        );
+        assert_eq!(
+            timeout(
+                Duration::from_millis(200),
+                cache.put_if_absent_for_handle(handle, 0, Bytes::from_static(b"different")),
+            )
+            .await
+            .expect("conflict put must not block on write lock")
+            .unwrap(),
+            PutIfAbsentResult::HashConflict
+        );
+        assert_eq!(
+            timeout(
+                Duration::from_millis(200),
+                cache.put_if_absent_contiguous_for_handle(
+                    handle,
+                    0,
+                    0,
+                    Bytes::from_static(b"payload-0"),
+                ),
+            )
+            .await
+            .expect("contiguous duplicate put must not block on write lock")
+            .unwrap(),
+            PutIfAbsentResult::AlreadyPresent
+        );
+    }
+
+    #[tokio::test]
+    async fn notify_exact_part_waiters_skips_empty_shard_and_keeps_count_in_sync() {
+        let cache = ChunkCache::new(Options::default());
+        let shard_idx = ChunkCache::exact_part_waiter_shard(88, 3);
+        assert_eq!(
+            cache.exact_part_waiters[shard_idx]
+                .count
+                .load(Ordering::Acquire),
+            0
+        );
+
+        // Hold the shard mutex while count == 0: notify must skip the mutex.
+        {
+            let _lock = cache.exact_part_waiters[shard_idx].waiters.lock().unwrap();
+            cache.notify_exact_part_waiters(88, 3);
+        }
+
+        let waiter = cache.exact_part_waiter(88, 3).unwrap();
+        assert_eq!(
+            cache.exact_part_waiters[shard_idx]
+                .count
+                .load(Ordering::Acquire),
+            1
+        );
+        let notified = waiter.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        cache
+            .add_for_stream_id(88, 3, Bytes::from_static(b"ready"))
+            .await
+            .unwrap();
+        timeout(Duration::from_millis(200), notified)
+            .await
+            .expect("registered waiter must wake");
+        assert_eq!(
+            cache.exact_part_waiters[shard_idx]
+                .count
+                .load(Ordering::Acquire),
+            0
+        );
     }
 }

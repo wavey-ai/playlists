@@ -1480,7 +1480,8 @@ impl CacheMesh {
         let (class_runtime, own_class_runtime) = if split {
             match &self.config.class_runtime {
                 ClassLaneRuntime::OwnThread => {
-                    let runtime = tokio::runtime::Builder::new_current_thread()
+                    let runtime = tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(2)
                         .enable_all()
                         .thread_name("cache-mesh-video")
                         .build()?;
@@ -1531,7 +1532,6 @@ impl CacheMesh {
             allowed_peers: ArcSwap::from_pointee(self.config.allowed_peers.clone()),
             peer_regions: RwLock::new(HashMap::new()),
             peer_roles: RwLock::new(HashMap::new()),
-            remote_slots: RwLock::new(HashSet::new()),
             counters: Arc::new(CacheMeshFecCounters::default()),
             leases: Arc::new(StdMutex::new(HashMap::new())),
             served: Arc::new(StdMutex::new(Vec::new())),
@@ -1643,18 +1643,14 @@ impl CacheMesh {
             ));
         }
         if let Some(runtime) = own_class_runtime {
-            // The thread drives the class lane's tasks until the mesh shuts
-            // down (or its handle is dropped), then drops the runtime.
+            // Shut down the dedicated class runtime once the mesh shuts down
+            // (or its handle is dropped). OwnedRuntime::drop uses
+            // shutdown_background(), which is safe to call from an async task.
             let mut shutdown_rx = shutdown_rx.clone();
-            std::thread::Builder::new()
-                .name("cache-mesh-video".into())
-                .spawn(move || {
-                    if let Some(runtime) = &runtime.0 {
-                        runtime.block_on(async move {
-                            let _ = shutdown_rx.changed().await;
-                        });
-                    }
-                })?;
+            tokio::spawn(async move {
+                let _ = shutdown_rx.changed().await;
+                drop(runtime);
+            });
         }
         drop(shutdown_rx);
 
@@ -1668,6 +1664,7 @@ impl CacheMesh {
 
         Ok(CacheMeshHandle {
             shutdown_tx,
+            cache: self.cache,
             shared,
             socket,
             node_id: self.config.node_id,
@@ -1724,9 +1721,6 @@ struct MeshShared {
     allowed_peers: ArcSwap<HashSet<SocketAddr>>,
     peer_regions: RwLock<HashMap<SocketAddr, String>>,
     peer_roles: RwLock<HashMap<SocketAddr, CacheMeshRole>>,
-    /// Slots that came from a peer, by stream lifetime (the handle: stream,
-    /// index and generation; a generation alone is per index) and slot.
-    remote_slots: RwLock<HashSet<(StreamHandle, usize)>>,
     counters: Arc<CacheMeshFecCounters>,
     leases: LeaseTable,
     served: ServedTable,
@@ -1832,6 +1826,7 @@ impl MeshShared {
 
 pub struct CacheMeshHandle {
     shutdown_tx: watch::Sender<()>,
+    cache: Arc<ChunkCache>,
     shared: Arc<MeshShared>,
     socket: Arc<UdpSocket>,
     node_id: String,
@@ -2087,7 +2082,7 @@ impl CacheMeshHandle {
     /// Slots that this node took from a peer and still remembers. It is at
     /// most the slots that its cache retains.
     pub async fn remote_slot_count(&self) -> usize {
-        self.shared.remote_slots.read().await.len()
+        self.cache.remote_slot_count()
     }
 
     /// How long ago this node last heard from any peer that it may take
@@ -2617,6 +2612,34 @@ fn datagram_fragments(bytes: usize) -> usize {
     (bytes + 8).div_ceil(FRAGMENT_PAYLOAD).max(1)
 }
 
+const REPAIR_LOSS_CACHE_SIZE: usize = 256;
+
+#[derive(Clone, Copy)]
+struct RepairLossCacheEntry {
+    source_symbols: u32,
+    loss_bits: u64,
+    failure_bits: u64,
+    limit: u32,
+    repair: u32,
+    valid: bool,
+}
+
+impl RepairLossCacheEntry {
+    const EMPTY: Self = Self {
+        source_symbols: 0,
+        loss_bits: 0,
+        failure_bits: 0,
+        limit: 0,
+        repair: 0,
+        valid: false,
+    };
+}
+
+thread_local! {
+    static REPAIR_LOSS_CACHE: std::cell::RefCell<[RepairLossCacheEntry; REPAIR_LOSS_CACHE_SIZE]> =
+        const { std::cell::RefCell::new([RepairLossCacheEntry::EMPTY; REPAIR_LOSS_CACHE_SIZE]) };
+}
+
 /// Fewest repair symbols with which an object of `source_symbols` survives a
 /// link that loses each symbol with probability `symbol_loss`, except once
 /// in `1 / failure` objects.
@@ -2625,7 +2648,27 @@ fn repair_symbols_for_loss(source_symbols: u32, symbol_loss: f64, failure: f64, 
     if loss <= 0.0 {
         return 0;
     }
+    let loss_bits = loss.to_bits();
+    let failure_bits = failure.to_bits();
+    let hash = u64::from(source_symbols).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ loss_bits.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        ^ failure_bits.wrapping_mul(0x94d0_49bb_1331_11eb)
+        ^ u64::from(limit);
+    let slot = ((hash ^ (hash >> 32)) as usize) & (REPAIR_LOSS_CACHE_SIZE - 1);
+    if let Some(cached) = REPAIR_LOSS_CACHE.with(|cache| {
+        let entry = cache.borrow()[slot];
+        (entry.valid
+            && entry.source_symbols == source_symbols
+            && entry.loss_bits == loss_bits
+            && entry.failure_bits == failure_bits
+            && entry.limit == limit)
+            .then_some(entry.repair)
+    }) {
+        return cached;
+    }
+
     let ratio = loss / (1.0 - loss);
+    let mut repair_result = limit;
     for repair in 0..=limit {
         // The object is lost when more than `repair` of its symbols are.
         let symbols = f64::from(source_symbols + repair);
@@ -2636,10 +2679,22 @@ fn repair_symbols_for_loss(source_symbols: u32, symbol_loss: f64, failure: f64, 
             survives += term;
         }
         if 1.0 - survives <= failure {
-            return repair;
+            repair_result = repair;
+            break;
         }
     }
-    limit
+
+    REPAIR_LOSS_CACHE.with(|cache| {
+        cache.borrow_mut()[slot] = RepairLossCacheEntry {
+            source_symbols,
+            loss_bits,
+            failure_bits,
+            limit,
+            repair: repair_result,
+            valid: true,
+        };
+    });
+    repair_result
 }
 
 impl FecSender {
@@ -3266,9 +3321,6 @@ impl FecReceiver {
         }
 
         self.admit_decoder_peer(peer);
-        if !self.observations.contains_key(&key) {
-            self.make_observation_room();
-        }
         let decoder = self
             .decoders
             .get_mut(&peer)
@@ -3288,46 +3340,43 @@ impl FecReceiver {
             }
         };
 
-        let observation = self.observations.entry(key).or_insert_with(|| {
-            self.observation_order.push_back(key);
-            FecBlockObservation {
-                source_symbols: header.source_symbols,
-                received_source_symbols: HashSet::new(),
-                last_seen_datagram: self.observed_datagrams,
-                first_seen_us: received_us,
-                fragments: datagram_fragments(bytes.len()) as u32,
-            }
-        });
-        observation.last_seen_datagram = self.observed_datagrams;
-        self.observation_expiries
-            .push_back((self.observed_datagrams, key));
-        if is_source {
-            observation
-                .received_source_symbols
-                .insert(encoding_symbol_id);
-        }
-
         let decoded = decoded.map(Bytes::from);
         let mut first_seen_us = received_us;
         if let Some(frame) = decoded.as_ref() {
             let observation = self.observations.remove(&key);
             let fragments = observation
                 .as_ref()
-                .map_or(1, |observation| observation.fragments);
+                .map_or_else(|| datagram_fragments(bytes.len()) as u32, |o| o.fragments);
             if let Some(observation) = observation.as_ref() {
                 first_seen_us = observation.first_seen_us;
             }
-            let missing_source_symbols = observation
-                .map(|observation| {
-                    (0..u32::from(observation.source_symbols))
-                        .filter(|encoding_symbol_id| {
-                            !observation
-                                .received_source_symbols
-                                .contains(encoding_symbol_id)
-                        })
-                        .collect::<HashSet<_>>()
-                })
-                .unwrap_or_default();
+            let missing_source_symbols = match observation {
+                Some(mut observation) => {
+                    if is_source {
+                        observation
+                            .received_source_symbols
+                            .insert(encoding_symbol_id);
+                    }
+                    if observation.received_source_symbols.len()
+                        == usize::from(observation.source_symbols)
+                    {
+                        HashSet::new()
+                    } else {
+                        (0..u32::from(observation.source_symbols))
+                            .filter(|sym| !observation.received_source_symbols.contains(sym))
+                            .collect()
+                    }
+                }
+                None => {
+                    if is_source && header.source_symbols == 1 {
+                        HashSet::new()
+                    } else {
+                        (0..u32::from(header.source_symbols))
+                            .filter(|&sym| !(is_source && sym == encoding_symbol_id))
+                            .collect()
+                    }
+                }
+            };
             if missing_source_symbols.is_empty() {
                 self.record_block(peer, u32::from(header.source_symbols), fragments, 0);
             }
@@ -3361,6 +3410,30 @@ impl FecReceiver {
             if self.observation_order.len() > self.max_inflight_frames.saturating_mul(2) {
                 self.observation_order
                     .retain(|candidate| self.observations.contains_key(candidate));
+            }
+        } else {
+            if !self.observations.contains_key(&key) {
+                self.make_observation_room();
+            }
+            let observation = self.observations.entry(key).or_insert_with(|| {
+                self.observation_order.push_back(key);
+                FecBlockObservation {
+                    source_symbols: header.source_symbols,
+                    received_source_symbols: HashSet::with_capacity(usize::from(
+                        header.source_symbols,
+                    )),
+                    last_seen_datagram: self.observed_datagrams,
+                    first_seen_us: received_us,
+                    fragments: datagram_fragments(bytes.len()) as u32,
+                }
+            });
+            observation.last_seen_datagram = self.observed_datagrams;
+            self.observation_expiries
+                .push_back((self.observed_datagrams, key));
+            if is_source {
+                observation
+                    .received_source_symbols
+                    .insert(encoding_symbol_id);
             }
         }
 
@@ -3638,99 +3711,124 @@ async fn receive_task(
         .map_or(0x9e37_79b9_7f4a_7c15, |elapsed| elapsed.as_nanos() as u64)
         | 1;
 
+    // Drain up to 32 already-queued datagrams per reactor wakeup so bursts
+    // (e.g., 4K video symbols) amortize tokio::select! / readiness overhead
+    // without starving shutdown or other tasks on the executor.
+    const RECEIVE_BATCH_LIMIT: usize = 32;
+
     loop {
-        tokio::select! {
+        let first = tokio::select! {
             _ = shutdown_rx.changed() => {
                 debug!("cache mesh receive task shutting down");
                 return;
             }
             result = socket.recv_from(&mut buf) => {
-                let (len, from) = match result {
+                match result {
                     Ok(received) => received,
                     Err(err) => {
                         error!(error = %err, "cache mesh UDP receive failed");
                         continue;
                     }
-                };
-                let received_us = unix_micros();
-                if config.receive_loss_ppm > 0 {
-                    loss_state ^= loss_state << 13;
-                    loss_state ^= loss_state >> 7;
-                    loss_state ^= loss_state << 17;
-                    if loss_state % 1_000_000 < u64::from(config.receive_loss_ppm) {
-                        continue;
-                    }
                 }
-                // Before anything else reads the datagram: an observer that
-                // cuts it through to clients must never see it either. A
-                // datagram on the class socket comes from the peer's class
-                // socket, and the peer is known by its main address.
-                let Some(peer) = shared.authorized_sender(lane, from) else {
-                    counters
-                        .rx_unauthorized_datagrams
-                        .fetch_add(1, Ordering::Relaxed);
-                    continue;
-                };
+            }
+        };
 
-                // Heard on receipt, before FEC decode: a peer whose blocks
-                // are slow to complete is still alive.
-                if heard.due(peer, config.bind_addr) {
-                    PeerHeard::stamp(&shared.peer_seen, peer);
-                }
-                if let Some(observer) = &observer.0 {
-                    observer.datagram(peer, &buf[..len]);
-                }
-                let pushed = receiver.push_at(peer, &buf[..len], received_us);
-                let decoded_us = unix_micros();
-                counters.decode_nanoseconds.fetch_add(
-                    decoded_us.saturating_sub(received_us).saturating_mul(1_000),
-                    Ordering::Relaxed,
-                );
-                let DecodedBlock { frame: decoded, first_seen_us } = match pushed {
-                    Ok(Some(decoded)) => {
-                        if let Some(observer) = &observer.0 {
-                            observer.decoded(peer, &buf[..len], &decoded.frame);
-                        }
-                        decoded
-                    }
-                    Ok(None) => continue,
+        let mut next = Some(first);
+        for batch_index in 0..RECEIVE_BATCH_LIMIT {
+            let (len, from) = match next.take() {
+                Some(received) => received,
+                None => match socket.try_recv_from(&mut buf) {
+                    Ok(received) => received,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
                     Err(err) => {
-                        warn!(peer = %peer, error = %err, "cache mesh FEC decode failed");
+                        error!(error = %err, "cache mesh UDP receive failed");
+                        break;
+                    }
+                },
+            };
+            let _ = batch_index;
+            let received_us = unix_micros();
+            if config.receive_loss_ppm > 0 {
+                loss_state ^= loss_state << 13;
+                loss_state ^= loss_state >> 7;
+                loss_state ^= loss_state << 17;
+                if loss_state % 1_000_000 < u64::from(config.receive_loss_ppm) {
+                    continue;
+                }
+            }
+            // Before anything else reads the datagram: an observer that
+            // cuts it through to clients must never see it either. A
+            // datagram on the class socket comes from the peer's class
+            // socket, and the peer is known by its main address.
+            let Some(peer) = shared.authorized_sender(lane, from) else {
+                counters
+                    .rx_unauthorized_datagrams
+                    .fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+
+            // Heard on receipt, before FEC decode: a peer whose blocks
+            // are slow to complete is still alive.
+            if heard.due(peer, config.bind_addr) {
+                PeerHeard::stamp(&shared.peer_seen, peer);
+            }
+            if let Some(observer) = &observer.0 {
+                observer.datagram(peer, &buf[..len]);
+            }
+            let pushed = receiver.push_at(peer, &buf[..len], received_us);
+            let decoded_us = unix_micros();
+            counters.decode_nanoseconds.fetch_add(
+                decoded_us.saturating_sub(received_us).saturating_mul(1_000),
+                Ordering::Relaxed,
+            );
+            let DecodedBlock {
+                frame: decoded,
+                first_seen_us,
+            } = match pushed {
+                Ok(Some(decoded)) => {
+                    if let Some(observer) = &observer.0 {
+                        observer.decoded(peer, &buf[..len], &decoded.frame);
+                    }
+                    decoded
+                }
+                Ok(None) => continue,
+                Err(err) => {
+                    warn!(peer = %peer, error = %err, "cache mesh FEC decode failed");
+                    continue;
+                }
+            };
+            match MeshFrame::decode(decoded) {
+                Ok(frame) => {
+                    if frame.node_id() == config.node_id {
+                        heard.own_address(&shared.peer_seen, peer);
                         continue;
                     }
-                };
-                match MeshFrame::decode(decoded) {
-                    Ok(frame) => {
-                        if frame.node_id() == config.node_id {
-                            heard.own_address(&shared.peer_seen, peer);
-                            continue;
-                        }
-                        if class_socket
-                            && !matches!(
-                                frame,
-                                MeshFrame::Chunk { .. } | MeshFrame::Initialization { .. }
-                            )
-                        {
-                            debug!(peer = %peer, "cache mesh control frame on the class socket ignored");
-                            continue;
-                        }
-                        handle_frame(
+                    if class_socket
+                        && !matches!(
                             frame,
-                            peer,
-                            FrameHandler {
-                                cache: &cache,
-                                shared: &shared,
-                                counters: &counters,
-                                config: &config,
-                                replica_tx: replica_tx.as_ref(),
-                                class_replicas: class_replicas.as_ref(),
-                                rx_first_us: first_seen_us,
-                                decoded_us,
-                            },
-                        ).await;
+                            MeshFrame::Chunk { .. } | MeshFrame::Initialization { .. }
+                        )
+                    {
+                        debug!(peer = %peer, "cache mesh control frame on the class socket ignored");
+                        continue;
                     }
-                    Err(err) => warn!(peer = %peer, error = %err, "cache mesh frame decode failed"),
+                    handle_frame(
+                        frame,
+                        peer,
+                        FrameHandler {
+                            cache: &cache,
+                            shared: &shared,
+                            counters: &counters,
+                            config: &config,
+                            replica_tx: replica_tx.as_ref(),
+                            class_replicas: class_replicas.as_ref(),
+                            rx_first_us: first_seen_us,
+                            decoded_us,
+                        },
+                    )
+                    .await;
                 }
+                Err(err) => warn!(peer = %peer, error = %err, "cache mesh frame decode failed"),
             }
         }
     }
@@ -3883,7 +3981,6 @@ impl FrameHandler<'_> {
 }
 
 async fn handle_frame(frame: MeshFrame, peer: SocketAddr, handler: FrameHandler<'_>) {
-    lock(&handler.shared.peer_seen).insert(peer, Instant::now());
     match frame {
         MeshFrame::Hello {
             node_id,
@@ -3970,43 +4067,17 @@ async fn handle_frame(frame: MeshFrame, peer: SocketAddr, handler: FrameHandler<
                 return;
             }
             let bytes = payload.len();
-            let remote_key = (handle, slot_id);
-            // The set tells the copy loop which slots came from a peer, so
-            // that it does not send them back. An edge has no copy loop: it
-            // must not keep a set that nothing reads and nothing prunes.
-            //
-            // The slot is marked before the write, and the set stays locked
-            // until the write is done: the write advances the watermark,
-            // which wakes the copy loop at once, and the loop must see the
-            // slot as remote. Holding the lock also keeps a prune, which
-            // drops slots above the watermark, from running in between.
-            let mut remote_slots = if handler.config.role != CacheMeshRole::Edge {
-                Some(handler.shared.remote_slots.write().await)
-            } else {
-                None
-            };
-            let marked = match remote_slots.as_mut() {
-                Some(remote_slots) => mark_remote_slot(
-                    handler.cache,
-                    remote_slots,
-                    remote_key,
-                    handler.config.max_remote_slots,
-                    handler.counters,
-                ),
-                None => false,
-            };
+            // Mark mesh provenance directly in the slot tag atomically as part
+            // of the write (before the watermark advances or any waiter wakes),
+            // so the copy loop sees it lock-free and never sends it back. An
+            // edge has no copy loop so it leaves the remote flag false.
+            let mark_remote = handler.config.role != CacheMeshRole::Edge;
             // A peer's part may replace a newer id of the same generation: a
             // restarted origin numbers its parts from the start again.
             let written = handler
                 .cache
-                .add_remote_for_handle(handle, slot_id, payload)
+                .add_remote_for_handle(handle, slot_id, payload, mark_remote)
                 .await;
-            if written.is_err() && marked {
-                if let Some(remote_slots) = remote_slots.as_mut() {
-                    remote_slots.remove(&remote_key);
-                }
-            }
-            drop(remote_slots);
             if let Err(err) = written {
                 warn!(
                     node_id,
@@ -4225,34 +4296,6 @@ async fn admit_peer(shared: &MeshShared, peer: SocketAddr, max_peers: usize) -> 
         return None;
     }
     Some(peers.insert(peer))
-}
-
-/// Mark a slot as received from a peer, under the held lock. A full set is
-/// first pruned to the slots that the cache retains; it never drops a slot
-/// that the cache still holds, which the copy loop would send back. Returns
-/// whether the slot was newly marked.
-fn mark_remote_slot(
-    cache: &ChunkCache,
-    remote_slots: &mut HashSet<(StreamHandle, usize)>,
-    key: (StreamHandle, usize),
-    max_remote_slots: usize,
-    counters: &CacheMeshFecCounters,
-) -> bool {
-    if remote_slots.contains(&key) {
-        return false;
-    }
-    if remote_slots.len() >= max_remote_slots.max(1) {
-        retain_retained_remote_slots(cache, remote_slots);
-        if remote_slots.len() >= max_remote_slots.max(1) {
-            // Only a limit set below the cache's capacity gets here. The part
-            // is still stored; the copy loop may send it back once.
-            counters
-                .remote_slot_evictions
-                .fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-    }
-    remote_slots.insert(key)
 }
 
 #[cfg(test)]
@@ -4548,42 +4591,6 @@ fn same_bytes(a: &Bytes, b: &Bytes) -> bool {
 /// cache no longer retains.
 const REMOTE_SLOT_PRUNE_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Forget the slots that came from a peer and that the cache no longer
-/// retains: slots behind the window of their stream, and slots of a stream
-/// that was released or whose index was reused.
-async fn forget_unretained_remote_slots(
-    cache: &ChunkCache,
-    remote_slots: &RwLock<HashSet<(StreamHandle, usize)>>,
-) {
-    // The streams and their watermarks are read under the lock. The receive
-    // task marks a slot and writes it under the same lock, so a slot that is
-    // being received is never seen above the watermark, or in a stream not
-    // yet created, here.
-    let mut remote_slots = remote_slots.write().await;
-    retain_retained_remote_slots(cache, &mut remote_slots);
-}
-
-/// [`forget_unretained_remote_slots`] on the locked set.
-fn retain_retained_remote_slots(
-    cache: &ChunkCache,
-    remote_slots: &mut HashSet<(StreamHandle, usize)>,
-) {
-    let retained_ranges = cache
-        .stream_handles()
-        .into_iter()
-        .filter_map(|handle| {
-            cache
-                .last_for_handle(handle)
-                .map(|last| (handle, (cache.retained_start(last), last)))
-        })
-        .collect::<HashMap<_, _>>();
-    remote_slots.retain(|(stream, slot_id)| {
-        retained_ranges
-            .get(stream)
-            .is_some_and(|(start, last)| slot_id >= start && slot_id <= last)
-    });
-}
-
 /// A chunk frame without its payload: the payload follows it.
 fn chunk_frame_header(
     out: &mut Vec<u8>,
@@ -4701,9 +4708,11 @@ async fn sync_task(
     let mut pass_streams: Vec<StreamHandle> = Vec::new();
     // The children's cursors, initializations and warm-up windows.
     let mut lane_children = LaneChildren::default();
-    // Demand replication state: the leases the last tick saw, and the
-    // warm-up byte allowance of each child.
+    // Demand replication state: the leases the last tick saw, the set of
+    // unique children holding at least one lease, and the warm-up byte
+    // allowance of each child.
     let mut active: HashSet<(SocketAddr, u64)> = HashSet::new();
+    let mut active_children: HashSet<SocketAddr> = HashSet::new();
     let mut backfill_tokens: HashMap<SocketAddr, f64> = HashMap::new();
     let mut last_remote_slot_prune = Instant::now();
     let mut last_tick = Instant::now();
@@ -4757,11 +4766,13 @@ async fn sync_task(
             last_tick = now;
             if demand {
                 let mut current = HashSet::new();
+                active_children.clear();
                 {
                     let mut leases = lock(&shared.leases);
                     leases.retain(|_, lease| lease.expires > now);
                     for (key, lease) in leases.iter_mut() {
                         current.insert(*key);
+                        active_children.insert(key.0);
                         // The lane of the playlist's class starts its
                         // warm-up window.
                         if lease.open.is_some() && lane.carries(&config, key.1) {
@@ -4779,13 +4790,13 @@ async fn sync_task(
                         forget_child_in_transit(handover, *stream_id, peer);
                     }
                 }
-                backfill_tokens.retain(|peer, _| current.iter().any(|(child, _)| child == peer));
+                backfill_tokens.retain(|peer, _| active_children.contains(peer));
                 active = current;
                 if config.backfill_bytes_per_sec > 0 {
                     let rate = config.backfill_bytes_per_sec as f64;
                     let burst = rate * BACKFILL_BURST.as_secs_f64();
-                    for (peer, _) in &active {
-                        let tokens = backfill_tokens.entry(*peer).or_insert(burst);
+                    for &peer in &active_children {
+                        let tokens = backfill_tokens.entry(peer).or_insert(burst);
                         *tokens = (*tokens + rate * elapsed.as_secs_f64()).min(burst);
                     }
                 }
@@ -4829,7 +4840,7 @@ async fn sync_task(
                     .await
                     .iter()
                     .copied()
-                    .filter(|peer| !demand || active.iter().any(|(child, _)| child == peer))
+                    .filter(|peer| !demand || active_children.contains(peer))
                     .filter(|peer| {
                         !config.same_region_only
                             || regions
@@ -4894,7 +4905,7 @@ async fn sync_task(
                 }
                 if last_remote_slot_prune.elapsed() >= REMOTE_SLOT_PRUNE_INTERVAL {
                     last_remote_slot_prune = Instant::now();
-                    prune_lane(&cache, &shared, lane, &mut lane_children, &streams).await;
+                    prune_lane(&shared, lane, &mut lane_children, &streams).await;
                 }
                 continue;
             }
@@ -4910,7 +4921,7 @@ async fn sync_task(
             let streams = cache.stream_handles();
             if last_remote_slot_prune.elapsed() >= REMOTE_SLOT_PRUNE_INTERVAL {
                 last_remote_slot_prune = Instant::now();
-                prune_lane(&cache, &shared, lane, &mut lane_children, &streams).await;
+                prune_lane(&shared, lane, &mut lane_children, &streams).await;
             }
             seen_last.retain_streams(&streams);
             if lane.split() {
@@ -5105,23 +5116,11 @@ async fn sync_task(
                     published_from.max(next)
                 };
 
-                // The slots of the range that came from a peer, read under
-                // one lock.
-                let from_peers = if config.role != CacheMeshRole::Distributor {
-                    let remote = shared.remote_slots.read().await;
-                    if remote.is_empty() {
-                        Vec::new()
-                    } else {
-                        (next..=last)
-                            .filter(|slot_id| remote.contains(&(handle, *slot_id)))
-                            .collect()
-                    }
-                } else {
-                    Vec::new()
-                };
+                // Skip slots that came from a peer (lock-free per-slot tag).
+                let skip_remote = config.role != CacheMeshRole::Distributor;
                 let batch = batches.entry(*peer).or_default();
                 for slot_id in next..=last {
-                    if from_peers.binary_search(&slot_id).is_ok() {
+                    if skip_remote && cache.is_remote_for_handle(handle, slot_id) {
                         batch.parts.push(QueuedPart {
                             stream: handle,
                             slot_id,
@@ -5316,20 +5315,16 @@ async fn sync_task(
     }
 }
 
-/// The prune of a lane, every `REMOTE_SLOT_PRUNE_INTERVAL`: the main lane
-/// forgets the remote slots that the cache no longer retains (both lanes
-/// share them), and each lane forgets the cursors of released streams and
-/// of peers that are gone.
+/// The prune of a lane, every `REMOTE_SLOT_PRUNE_INTERVAL`: each lane forgets
+/// the cursors of released streams and of peers that are gone. Remote slot
+/// provenance lives directly in each slot's tag and expires automatically on
+/// ring overwrite or stream reset without any global sweep.
 async fn prune_lane(
-    cache: &ChunkCache,
     shared: &MeshShared,
-    lane: Lane,
+    #[cfg_attr(not(test), allow(unused_variables))] lane: Lane,
     lane_children: &mut LaneChildren,
     streams: &[StreamHandle],
 ) {
-    if !lane.is_class() {
-        forget_unretained_remote_slots(cache, &shared.remote_slots).await;
-    }
     let peers = shared.peers.read().await.clone();
     forget_dead_cursors(
         &mut lane_children.sent,
@@ -5723,7 +5718,7 @@ mod tests {
             .unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(parent_cache.get_for_stream_id(8, 0).await.is_none());
-        assert!(edge.shared.remote_slots.read().await.is_empty());
+        assert_eq!(edge.remote_slot_count().await, 0);
 
         parent.shutdown();
         edge.shutdown();
@@ -6801,39 +6796,23 @@ mod tests {
         sender.send(&socket, peer, &[0_u8; 100]).await.unwrap();
     }
 
-    /// A full set of remote slots is pruned to what the cache retains; it
-    /// never drops a slot that the cache holds, which would be sent back.
+    /// Per-slot remote provenance tags stay exact for every retained slot in
+    /// the ring and automatically expire overwritten slots with zero evictions.
     #[tokio::test]
     async fn a_full_remote_slot_set_is_pruned_and_keeps_retained_slots() {
         let cache = ChunkCache::new(demand_options());
-        let counters = CacheMeshFecCounters::default();
         let stream = cache.resolve_or_create_stream(7).await;
-        let mut remote_slots = HashSet::new();
         for slot_id in 0..100_usize {
             cache
-                .add_for_handle(stream, slot_id, Bytes::from_static(b"part"))
+                .add_remote_for_handle(stream, slot_id, Bytes::from_static(b"part"), true)
                 .await
                 .unwrap();
-            assert!(mark_remote_slot(
-                &cache,
-                &mut remote_slots,
-                (stream, slot_id),
-                80,
-                &counters,
-            ));
         }
-        // The set reached 80 and was pruned to the 64 retained slots.
-        assert!(remote_slots.len() <= 80);
-        assert!((36..100).all(|slot_id| remote_slots.contains(&(stream, slot_id))));
-        assert_eq!(counters.snapshot().remote_slot_evictions, 0);
-        // A limit below what the cache retains cannot be kept without
-        // dropping a live slot: the part is left unmarked and counted.
-        let mut small = HashSet::new();
-        for slot_id in 36..100_usize {
-            mark_remote_slot(&cache, &mut small, (stream, slot_id), 8, &counters);
-        }
-        assert_eq!(small.len(), 8);
-        assert_eq!(counters.snapshot().remote_slot_evictions, 56);
+        // Only the 64 retained slots (36..100) are marked remote; older slots
+        // were overwritten in the ring and forgotten automatically.
+        assert_eq!(cache.remote_slot_count(), 64);
+        assert!((0..36).all(|slot_id| !cache.is_remote_for_handle(stream, slot_id)));
+        assert!((36..100).all(|slot_id| cache.is_remote_for_handle(stream, slot_id)));
     }
 
     #[test]
@@ -7649,37 +7628,36 @@ mod tests {
     #[tokio::test]
     async fn remote_slots_that_the_cache_has_dropped_are_forgotten() {
         let cache = ChunkCache::new(demand_options());
-        let remote_slots = RwLock::new(HashSet::new());
         let old = cache.resolve_or_create_stream(7).await;
         cache
-            .add_for_handle(old, 0, Bytes::from_static(b"part"))
+            .add_remote_for_handle(old, 0, Bytes::from_static(b"part"), true)
             .await
             .unwrap();
-        remote_slots.write().await.insert((old, 0_usize));
         // Stream 7 again, on another index with the same generation number.
         cache.zero_stream_id(7);
         let stream = cache.resolve_or_create_stream(7).await;
         assert_ne!(stream, old);
         for slot_id in 0..400_usize {
             cache
-                .add_for_handle(stream, slot_id, Bytes::from_static(b"part"))
+                .add_remote_for_handle(stream, slot_id, Bytes::from_static(b"part"), true)
                 .await
                 .unwrap();
-            remote_slots.write().await.insert((stream, slot_id));
         }
         // A stream that the cache does not hold.
         let gone = cache.resolve_or_create_stream(9).await;
+        cache
+            .add_remote_for_handle(gone, 3, Bytes::from_static(b"part"), true)
+            .await
+            .unwrap();
         cache.release_stream_id(9).await;
-        remote_slots.write().await.insert((gone, 3_usize));
 
-        forget_unretained_remote_slots(&cache, &remote_slots).await;
-
-        // The cache retains the last 64 slots of the stream.
-        let left = remote_slots.read().await;
-        assert_eq!(left.len(), 64);
-        assert!(left
-            .iter()
-            .all(|(kept, slot_id)| *kept == stream && *slot_id >= 336));
+        // The cache retains only the last 64 slots of `stream`; old, gone, and
+        // overwritten slots are no longer remote without any background prune.
+        assert_eq!(cache.remote_slot_count(), 64);
+        assert!(!cache.is_remote_for_handle(old, 0));
+        assert!(!cache.is_remote_for_handle(gone, 3));
+        assert!((0..336).all(|slot_id| !cache.is_remote_for_handle(stream, slot_id)));
+        assert!((336..400).all(|slot_id| cache.is_remote_for_handle(stream, slot_id)));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -8437,6 +8415,47 @@ mod tests {
         assert!((9..=12).contains(&repair), "{repair}");
         // The limit holds.
         assert_eq!(repair_symbols_for_loss(300, 0.5, 0.001, 40), 40);
+        // Repeated calls hit the memoization cache and return identical values.
+        assert_eq!(repair_symbols_for_loss(1, 0.1, 0.02, 32), 1);
+        assert_eq!(repair_symbols_for_loss(1, 0.1, 0.002, 32), 2);
+        assert_eq!(repair_symbols_for_loss(300, 0.01, 0.001, 255), repair);
+        assert_eq!(repair_symbols_for_loss(300, 0.5, 0.001, 40), 40);
+    }
+
+    #[test]
+    fn single_symbol_fec_decode_bypasses_observation_queues() {
+        let stats = Arc::new(CacheMeshFecCounters::default());
+        let mut receiver = FecReceiver::new(Arc::clone(&stats));
+        let peer: SocketAddr = "127.0.0.1:9940".parse().unwrap();
+        let mut encoder = DatagramFecEncoder::new()
+            .with_symbol_size(128)
+            .with_repair_symbols(1);
+
+        // Source-symbol immediate decode leaves observation state untouched.
+        let block1 = encoder.encode_object(b"audio-frame-1").unwrap();
+        assert_eq!(
+            receiver.push(peer, &block1[0]).unwrap(),
+            Some(Bytes::from_static(b"audio-frame-1"))
+        );
+        assert!(receiver.observations.is_empty());
+        assert!(receiver.observation_order.is_empty());
+        assert!(receiver.observation_expiries.is_empty());
+        assert!(receiver.recoveries.is_empty());
+
+        // Repair-symbol immediate decode records a recovery without touching
+        // the inflight observation maps.
+        let block2 = encoder.encode_object(b"audio-frame-2").unwrap();
+        assert_eq!(
+            receiver.push(peer, &block2[1]).unwrap(),
+            Some(Bytes::from_static(b"audio-frame-2"))
+        );
+        assert!(receiver.observations.is_empty());
+        assert!(receiver.observation_order.is_empty());
+        assert!(receiver.observation_expiries.is_empty());
+        assert_eq!(receiver.recoveries.len(), 1);
+        let snap = stats.snapshot();
+        assert_eq!(snap.rx_decoded_objects, 2);
+        assert_eq!(snap.rx_repaired_objects, 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8866,10 +8885,10 @@ mod tests {
     /// already marked as remote. The check runs inside the wake-up, so it
     /// sees exactly what the sync task would see if it ran at once.
     struct RemoteAtWake {
-        shared: Arc<MeshShared>,
+        cache: Arc<ChunkCache>,
         /// Stream and slot, in whatever lifetime the receiver gave it.
         slot: (u64, usize),
-        // 0: not woken, 1: marked, 2: not marked, 3: set locked.
+        // 0: not woken, 1: marked, 2: not marked.
         seen: std::sync::atomic::AtomicU8,
     }
 
@@ -8879,18 +8898,15 @@ mod tests {
         }
 
         fn wake_by_ref(self: &Arc<Self>) {
-            let seen = match self.shared.remote_slots.try_read() {
-                Ok(remote_slots)
-                    if remote_slots
-                        .iter()
-                        .any(|(stream, slot_id)| (stream.stream_id(), *slot_id) == self.slot) =>
-                {
-                    1
-                }
-                Ok(_) => 2,
-                // The receive task holds the set until the write is done, so
-                // the sync task waits for it and then sees the slot.
-                Err(_) => 3,
+            let (stream_id, slot_id) = self.slot;
+            let seen = if self
+                .cache
+                .resolve_stream(stream_id)
+                .is_some_and(|handle| self.cache.is_remote_for_handle(handle, slot_id))
+            {
+                1
+            } else {
+                2
             };
             let _ = self.seen.compare_exchange(
                 0,
@@ -8932,7 +8948,7 @@ mod tests {
         wait_for_hello(&receiver, 1).await;
 
         let probe = Arc::new(RemoteAtWake {
-            shared: Arc::clone(&receiver.shared),
+            cache: Arc::clone(&receiver_cache),
             slot: (7, 0),
             seen: std::sync::atomic::AtomicU8::new(0),
         });
@@ -8957,18 +8973,14 @@ mod tests {
         })
         .await
         .expect("the part was not published at the receiver");
-        assert_ne!(
+        assert_eq!(
             probe.seen.load(std::sync::atomic::Ordering::Acquire),
-            2,
+            1,
             "the publication woke the sender before the slot was marked remote"
         );
         let stream = receiver_cache.resolve_stream(7).unwrap();
-        assert!(receiver
-            .shared
-            .remote_slots
-            .read()
-            .await
-            .contains(&(stream, 0)));
+        assert!(receiver_cache.is_remote_for_handle(stream, 0));
+        assert_eq!(receiver.remote_slot_count().await, 1);
         sender.shutdown();
         receiver.shutdown();
     }
