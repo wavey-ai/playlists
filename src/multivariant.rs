@@ -4,6 +4,43 @@ use thiserror::Error;
 
 pub const LL_HLS_MULTIVARIANT_VERSION: u8 = 10;
 
+/// RFC 8216bis §4.4.6.2 `VIDEO-RANGE` attribute values (required by Apple HLS
+/// Authoring Spec §1.23 for HDR/10-bit variants).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoRange {
+    Sdr,
+    Pq,
+    Hlg,
+}
+
+impl VideoRange {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sdr => "SDR",
+            Self::Pq => "PQ",
+            Self::Hlg => "HLG",
+        }
+    }
+}
+
+/// RFC 8216bis §4.4.6.2 `HDCP-LEVEL` attribute values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HdcpLevel {
+    None,
+    Type0,
+    Type1,
+}
+
+impl HdcpLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "NONE",
+            Self::Type0 => "TYPE-0",
+            Self::Type1 => "TYPE-1",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VariantStream {
     uri: String,
@@ -12,11 +49,16 @@ pub struct VariantStream {
     codecs: Option<String>,
     resolution: Option<(u32, u32)>,
     frame_rate_millihertz: Option<u32>,
+    video_range: Option<VideoRange>,
+    hdcp_level: Option<HdcpLevel>,
+    closed_captions_none: bool,
+    audio_group: Option<String>,
+    stable_variant_id: Option<String>,
     pathway_id: Option<String>,
 }
 
-/// Whether a value is a valid HLS Content Steering Pathway ID: one or more
-/// characters from `[a-zA-Z0-9._-]`.
+/// Whether a value is a valid HLS Content Steering Pathway ID or Stable Variant
+/// ID: one or more characters from `[a-zA-Z0-9._-]`.
 pub fn is_valid_pathway_id(value: &str) -> bool {
     !value.is_empty()
         && value
@@ -26,9 +68,20 @@ pub fn is_valid_pathway_id(value: &str) -> bool {
 
 fn is_safe_quoted_uri(value: &str) -> bool {
     !value.is_empty()
+        && !value.starts_with('#')
+        && !value.chars().any(|character| {
+            character.is_control()
+                || character.is_ascii_whitespace()
+                || matches!(character, '"' | '\\')
+        })
+}
+
+fn is_safe_quoted_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.is_ascii()
         && !value
-            .chars()
-            .any(|character| character.is_control() || matches!(character, '"' | '\\'))
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || matches!(byte, b'"' | b'\\'))
 }
 
 impl VariantStream {
@@ -37,7 +90,11 @@ impl VariantStream {
         if uri.is_empty() {
             return Err(PlaylistError::EmptyUri);
         }
-        if uri.chars().any(char::is_control) {
+        if uri.starts_with('#')
+            || uri
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_ascii_whitespace())
+        {
             return Err(PlaylistError::InvalidUri);
         }
         if bandwidth_bps == 0 {
@@ -50,6 +107,11 @@ impl VariantStream {
             codecs: None,
             resolution: None,
             frame_rate_millihertz: None,
+            video_range: None,
+            hdcp_level: None,
+            closed_captions_none: false,
+            audio_group: None,
+            stable_variant_id: None,
             pathway_id: None,
         })
     }
@@ -139,6 +201,64 @@ impl VariantStream {
     pub fn pathway_id(&self) -> Option<&str> {
         self.pathway_id.as_deref()
     }
+
+    pub fn with_video_range(mut self, video_range: VideoRange) -> Self {
+        self.video_range = Some(video_range);
+        self
+    }
+
+    pub fn video_range(&self) -> Option<VideoRange> {
+        self.video_range
+    }
+
+    pub fn with_hdcp_level(mut self, hdcp_level: HdcpLevel) -> Self {
+        self.hdcp_level = Some(hdcp_level);
+        self
+    }
+
+    pub fn hdcp_level(&self) -> Option<HdcpLevel> {
+        self.hdcp_level
+    }
+
+    /// Declare `CLOSED-CAPTIONS=NONE` (recommended by Apple's HLS Authoring
+    /// Specification when a video variant carries no closed captions).
+    pub fn with_closed_captions_none(mut self) -> Self {
+        self.closed_captions_none = true;
+        self
+    }
+
+    pub fn closed_captions_none(&self) -> bool {
+        self.closed_captions_none
+    }
+
+    pub fn with_audio_group(mut self, group_id: impl Into<String>) -> Result<Self, PlaylistError> {
+        let group_id = group_id.into();
+        if !is_safe_quoted_id(&group_id) {
+            return Err(PlaylistError::InvalidAttributeValue);
+        }
+        self.audio_group = Some(group_id);
+        Ok(self)
+    }
+
+    pub fn audio_group(&self) -> Option<&str> {
+        self.audio_group.as_deref()
+    }
+
+    pub fn with_stable_variant_id(
+        mut self,
+        stable_id: impl Into<String>,
+    ) -> Result<Self, PlaylistError> {
+        let stable_id = stable_id.into();
+        if !is_valid_pathway_id(&stable_id) {
+            return Err(PlaylistError::InvalidStableVariantId);
+        }
+        self.stable_variant_id = Some(stable_id);
+        Ok(self)
+    }
+
+    pub fn stable_variant_id(&self) -> Option<&str> {
+        self.stable_variant_id.as_deref()
+    }
 }
 
 /// The `EXT-X-CONTENT-STEERING` tag of a multivariant playlist.
@@ -186,6 +306,7 @@ impl ContentSteering {
 pub struct MultivariantPlaylist {
     variants: Vec<VariantStream>,
     content_steering: Option<ContentSteering>,
+    independent_segments: bool,
 }
 
 impl MultivariantPlaylist {
@@ -196,7 +317,20 @@ impl MultivariantPlaylist {
         Ok(Self {
             variants,
             content_steering: None,
+            independent_segments: false,
         })
+    }
+
+    /// Emit `#EXT-X-INDEPENDENT-SEGMENTS` (RFC 8216bis §4.4.2.1; required by
+    /// Apple's HLS Authoring Specification for LL-HLS and seamless ABR
+    /// switching when all segments are self-initializing).
+    pub fn with_independent_segments(mut self, enabled: bool) -> Self {
+        self.independent_segments = enabled;
+        self
+    }
+
+    pub fn independent_segments(&self) -> bool {
+        self.independent_segments
     }
 
     /// Add Content Steering. Every variant must then name its pathway, and
@@ -265,6 +399,9 @@ impl MultivariantPlaylist {
             playlist,
             "#EXTM3U\n#EXT-X-VERSION:{LL_HLS_MULTIVARIANT_VERSION}"
         );
+        if self.independent_segments {
+            playlist.push_str("#EXT-X-INDEPENDENT-SEGMENTS\n");
+        }
         if let Some(content_steering) = &self.content_steering {
             let _ = write!(
                 playlist,
@@ -299,6 +436,21 @@ impl MultivariantPlaylist {
                     frame_rate_millihertz % 1_000
                 );
             }
+            if let Some(video_range) = variant.video_range() {
+                let _ = write!(playlist, ",VIDEO-RANGE={}", video_range.as_str());
+            }
+            if let Some(hdcp_level) = variant.hdcp_level() {
+                let _ = write!(playlist, ",HDCP-LEVEL={}", hdcp_level.as_str());
+            }
+            if variant.closed_captions_none() {
+                playlist.push_str(",CLOSED-CAPTIONS=NONE");
+            }
+            if let Some(audio_group) = variant.audio_group() {
+                let _ = write!(playlist, ",AUDIO=\"{audio_group}\"");
+            }
+            if let Some(stable_id) = variant.stable_variant_id() {
+                let _ = write!(playlist, ",STABLE-VARIANT-ID=\"{stable_id}\"");
+            }
             if let Some(pathway_id) = variant.pathway_id() {
                 let _ = write!(playlist, ",PATHWAY-ID=\"{pathway_id}\"");
             }
@@ -330,6 +482,10 @@ pub enum PlaylistError {
     InvalidFrameRate,
     #[error("a pathway ID must use only letters, digits, '.', '_' and '-'")]
     InvalidPathwayId,
+    #[error("a stable variant ID must use only letters, digits, '.', '_' and '-'")]
+    InvalidStableVariantId,
+    #[error("attribute value must be a nonempty safe quoted string")]
+    InvalidAttributeValue,
     #[error("content steering requires a pathway ID on every variant")]
     MissingPathwayId,
     #[error("the initial content steering pathway is not a pathway of any variant")]
