@@ -1,3 +1,4 @@
+pub mod apple_compliance;
 pub mod chunk_cache;
 #[cfg(feature = "compact-object")]
 pub mod compact_object;
@@ -84,6 +85,10 @@ pub struct Options {
     /// be removed once they are more than three target durations from the
     /// end). Default 3. Zero keeps the parts of every retained segment.
     pub parted_target_durations: u32,
+    /// Advertise `#EXT-X-INDEPENDENT-SEGMENTS` in rendered playlists (RFC
+    /// 8216bis 4.4.2.1; required by Apple's HLS Authoring Specification when
+    /// every segment starts on a self-contained key frame / audio frame).
+    pub independent_segments: bool,
 }
 
 /// Default PART-TARGET: one 2.5 ms Opus frame (120 samples at 48 kHz).
@@ -92,6 +97,35 @@ pub const DEFAULT_PART_TARGET_US: u32 = 2_500;
 pub const DEFAULT_SEGMENT_MIN_MS: u32 = 1_000;
 /// Default window of the rings.
 pub const DEFAULT_WINDOW_MS: u32 = 12_000;
+
+/// Compute a constant `PART-TARGET` with ~11% headroom above a nominal media
+/// part duration (for example `66_667` µs for 2-frame 30 fps video → `74_001` µs).
+///
+/// Apple CoreMedia (`-12642`) and RFC 8216bis §4.4.3.7 / §4.4.4.9 enforce both:
+/// - every `EXT-X-PART` duration `<= PART-TARGET`, and
+/// - every non-terminal `EXT-X-PART` duration `>= 0.85 * PART-TARGET`
+///   (including `INDEPENDENT=YES` parts).
+///
+/// Because CoreMedia also forbids `PART-TARGET` or `PART-HOLD-BACK` from
+/// changing across reloads, placing `PART-TARGET` at `111%` of nominal puts
+/// nominal parts at `90.1%` (`>= 85%`) and absorbs up to `+11%` keyframe/loop
+/// duration jitter without violating either bound or mutating playlist headers
+/// mid-stream.
+pub fn part_target_with_apple_headroom_us(nominal_part_us: u32) -> u32 {
+    let nominal = u64::from(nominal_part_us.max(1));
+    let with_headroom = nominal.saturating_mul(111).div_ceil(100);
+    u32::try_from(with_headroom).unwrap_or(u32::MAX)
+}
+
+/// Whether `part_us` satisfies RFC 8216bis §4.4.3.7 / §4.4.4.9 for a
+/// non-terminal partial segment under `part_target_us`:
+/// `0.85 * part_target_us <= part_us <= part_target_us`.
+pub fn is_within_apple_part_band(part_us: u64, part_target_us: u64) -> bool {
+    part_target_us > 0
+        && part_us > 0
+        && part_us <= part_target_us
+        && u128::from(part_us) * 100 >= u128::from(part_target_us) * 85
+}
 
 impl Default for Options {
     fn default() -> Self {
@@ -108,11 +142,29 @@ impl Default for Options {
             part_hold_back_ms: 0,
             window_ms: DEFAULT_WINDOW_MS,
             parted_target_durations: 3,
+            independent_segments: false,
         }
     }
 }
 
 impl Options {
+    /// Build Apple-compliant LL-HLS options for video/muxed streams with
+    /// constant headroom on `PART-TARGET` and `EXT-X-INDEPENDENT-SEGMENTS`
+    /// enabled.
+    pub fn apple_ll_hls_video(nominal_part_us: u32, gop_ms: u32) -> Self {
+        let gop_ms = gop_ms.max(1_000);
+        // Add 1 s ceiling headroom above nominal GOP when GOP is an exact
+        // integer second so occasional +5 ms loop/frame jitter never forces a
+        // mid-stream TARGETDURATION bump.
+        let target_duration_ms = gop_ms.saturating_add(1_000);
+        Self {
+            segment_min_ms: gop_ms,
+            target_duration_ms,
+            part_target_us: part_target_with_apple_headroom_us(nominal_part_us),
+            independent_segments: true,
+            ..Self::default()
+        }
+    }
     /// PART-TARGET in microseconds: `part_target_us`, or the default when it
     /// is zero.
     pub fn part_target_us(&self) -> u32 {
@@ -140,6 +192,13 @@ impl Options {
     /// floor when it is larger.
     pub fn part_hold_back_us(&self) -> u64 {
         (u64::from(self.part_target_us()) * 3).max(u64::from(self.part_hold_back_ms) * 1_000)
+    }
+
+    /// HOLD-BACK in microseconds: at least three target durations (RFC 8216bis
+    /// §4.4.3.8 / Apple CoreMedia `-12646`), and never less than
+    /// `PART-HOLD-BACK`.
+    pub fn hold_back_us(&self) -> u64 {
+        (u64::from(self.target_duration_secs()) * 3_000_000).max(self.part_hold_back_us())
     }
 
     /// The options with every derived value filled in. Idempotent.

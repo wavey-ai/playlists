@@ -2,7 +2,7 @@ use crate::Options;
 
 use bytes::Bytes;
 use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -58,7 +58,7 @@ pub struct PartPosition {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenditionReport {
     pub uri: String,
-    pub last_msn: Option<u32>,
+    pub last_msn: Option<u64>,
     pub last_part: Option<u32>,
 }
 
@@ -71,7 +71,7 @@ impl RenditionReport {
         }
     }
 
-    pub fn with_last_msn(mut self, last_msn: u32) -> Self {
+    pub fn with_last_msn(mut self, last_msn: u64) -> Self {
         self.last_msn = Some(last_msn);
         self
     }
@@ -85,7 +85,7 @@ impl RenditionReport {
 /// A closed segment, rendered once when it closed.
 #[derive(Clone, Debug)]
 struct ClosedSegment {
-    id: u32,
+    id: u64,
     /// Start, in microseconds after the start of the stream.
     start_us: u64,
     duration_us: u64,
@@ -99,13 +99,17 @@ struct ClosedSegment {
 /// The segment that parts are being added to.
 #[derive(Clone, Debug)]
 struct OpenSegment {
-    id: u32,
+    id: u64,
     start_us: u64,
     duration_us: u64,
     /// Bytes of the segment resource that its parts cover.
     byte_len: u64,
     parts: usize,
     last_sequence: u64,
+    /// Whether the most recently added part of this open segment was shorter
+    /// than 85% of `PART-TARGET` (RFC 8216bis §4.4.4.9 allows a short part only
+    /// as the last part of a segment).
+    last_part_short: bool,
     /// Every part so far has a byte range: the segment has one too.
     ranged: bool,
     range_start: u64,
@@ -115,11 +119,11 @@ struct OpenSegment {
 }
 
 impl OpenSegment {
-    fn new(id: u32, start_us: u64) -> Self {
+    fn new(id: u64, start_us: u64) -> Self {
         Self::with_part_lines_capacity(id, start_us, 0)
     }
 
-    fn with_part_lines_capacity(id: u32, start_us: u64, capacity: usize) -> Self {
+    fn with_part_lines_capacity(id: u64, start_us: u64, capacity: usize) -> Self {
         Self {
             id,
             start_us,
@@ -127,6 +131,7 @@ impl OpenSegment {
             byte_len: 0,
             parts: 0,
             last_sequence: 0,
+            last_part_short: false,
             ranged: true,
             range_start: 0,
             range_end: 0,
@@ -176,7 +181,7 @@ pub struct RenderedPieces {
     /// The tags up to PART-INF, shared with the manifest.
     head: Arc<str>,
     /// EXT-X-MEDIA-SEQUENCE, written straight into the playlist.
-    media_sequence: u32,
+    media_sequence: u64,
     /// Present for a delta update (`#EXT-X-SKIP:SKIPPED-SEGMENTS=N`); absent
     /// for a full playlist (which carries `#EXT-X-MAP:URI="init.mp4"`).
     skipped_segments: Option<usize>,
@@ -232,11 +237,21 @@ impl RenderedPieces {
 
 impl M3u8Manifest {
     pub fn new(options: Options) -> Self {
+        Self::with_initial_media_sequence(options, 1)
+    }
+
+    /// Create a live playlist whose first Media Sequence Number is
+    /// `initial_media_sequence` (clamped to at least 1). Using a monotonic
+    /// floor (such as wall-clock seconds or one above the previous session's
+    /// last MSN) keeps `EXT-X-MEDIA-SEQUENCE` from regressing across restarts
+    /// (RFC 8216bis §6.2.1).
+    pub fn with_initial_media_sequence(options: Options, initial_media_sequence: u64) -> Self {
         let options = options.normalized();
+        let initial_msn = initial_media_sequence.max(1);
         Self {
             seq: 0,
             closed: VecDeque::new(),
-            open: OpenSegment::new(1, 0),
+            open: OpenSegment::new(initial_msn, 0),
             start_time: Utc::now(),
             options,
             rendition_report_lines: String::new(),
@@ -262,26 +277,34 @@ impl M3u8Manifest {
 
     /// Whether a part of `duration_us` with this independence would open a
     /// new segment: an independent part once the open segment is at least
-    /// `segment_min_ms` long, or any part that would make the open
+    /// `segment_min_ms` long or its previous part was shorter than 85% of
+    /// `PART-TARGET` (RFC 8216bis §4.4.4.9 allows a short part only as the
+    /// last part of a segment), or any part that would make the open
     /// segment's EXTINF round above TARGETDURATION.
     pub fn opens_segment(&self, duration_us: u64, key: bool) -> bool {
         if self.open.parts == 0 {
             return false;
         }
-        (key && self.open.duration_us >= u64::from(self.options.segment_min_ms) * 1_000)
+        (key
+            && (self.open.duration_us >= u64::from(self.options.segment_min_ms) * 1_000
+                || self.open.last_part_short))
             || self.open.duration_us.saturating_add(duration_us) >= self.options.segment_limit_us()
     }
 
-    /// Set the EXT-X-RENDITION-REPORT lines. A report whose URI cannot be a
-    /// quoted string or is longer than 2,048 bytes is dropped, and at most
-    /// 256 reports are kept.
+    /// Set the EXT-X-RENDITION-REPORT lines. Per RFC 8216bis §4.4.5.4, a report
+    /// whose URI is empty, absolute (contains `://`), contains control
+    /// characters / quotes / backslashes, exceeds 2,048 bytes, or duplicates an
+    /// earlier report's URI is dropped, and at most 256 reports are kept.
+    /// `LAST-PART` is emitted only when `LAST-MSN` is also set.
     pub fn set_rendition_reports(&mut self, reports: Vec<RenditionReport>) {
         self.rendition_report_lines.clear();
+        let mut seen_uris = HashSet::new();
         for report in reports
             .iter()
             .filter(|report| {
                 report.uri.len() <= MAX_RENDITION_URI_BYTES
-                    && valid_quoted_string_value(&report.uri)
+                    && valid_relative_rendition_uri(&report.uri)
+                    && seen_uris.insert(report.uri.as_str())
             })
             .take(MAX_RENDITION_REPORTS)
         {
@@ -406,24 +429,35 @@ impl M3u8Manifest {
             byte_range,
         };
         let open = &mut self.open;
+        let part_target_us = u64::from(self.options.part_target_us());
         match byte_range {
-            Some(range) => {
-                open.byte_len = open.byte_len.max(range.offset.saturating_add(range.length));
+            Some(range) if open.ranged => {
+                let end = range.offset.saturating_add(range.length);
+                open.byte_len = open.byte_len.max(end);
                 if open.parts == 0 {
                     open.range_start = range.offset;
+                    open.range_end = end;
+                } else {
+                    open.range_start = open.range_start.min(range.offset);
+                    open.range_end = open.range_end.max(end);
                 }
-                open.range_end = range.offset.saturating_add(range.length);
             }
-            None => open.ranged = false,
+            _ => open.ranged = false,
         }
         open.parts += 1;
         open.duration_us += duration_us;
         open.last_sequence = self.seq;
-        append_part_line(&mut open.part_lines, open.id, &part);
+        open.last_part_short =
+            duration_us > 0 && u128::from(duration_us) * 100 < u128::from(part_target_us) * 85;
+        let effective_part = PartInfo {
+            byte_range: open.ranged.then_some(byte_range).flatten(),
+            ..part
+        };
+        append_part_line(&mut open.part_lines, open.id, &effective_part);
 
         PartPosition {
-            segment_id: self.open.id as usize,
-            sequence: self.seq as usize,
+            segment_id: usize::try_from(self.open.id).unwrap_or(usize::MAX),
+            sequence: usize::try_from(self.seq).unwrap_or(usize::MAX),
             index,
             new_segment,
         }
@@ -578,9 +612,12 @@ fn render_head(options: &Options, can_skip: bool) -> Arc<str> {
     let target_duration_us = u64::from(target_duration) * 1_000_000;
     let mut head = String::with_capacity(256);
     head.push_str("#EXTM3U\n#EXT-X-VERSION:9\n");
+    if options.independent_segments {
+        head.push_str("#EXT-X-INDEPENDENT-SEGMENTS\n");
+    }
     let _ = writeln!(head, "#EXT-X-TARGETDURATION:{target_duration}");
     head.push_str("#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,HOLD-BACK=");
-    push_seconds(&mut head, target_duration_us * 3);
+    push_seconds(&mut head, options.hold_back_us());
     head.push_str(",PART-HOLD-BACK=");
     push_seconds(&mut head, options.part_hold_back_us());
     if can_skip {
@@ -593,7 +630,7 @@ fn render_head(options: &Options, can_skip: bool) -> Arc<str> {
     head.into()
 }
 
-fn decimal_digits(value: u32) -> usize {
+fn decimal_digits(value: u64) -> usize {
     value
         .checked_ilog10()
         .map_or(1, |digits| digits as usize + 1)
@@ -695,7 +732,7 @@ pub fn parse_seconds_us(value: &str) -> Option<u64> {
         .checked_add(u64::from(round_up))
 }
 
-fn append_part_line(playlist: &mut String, segment_id: u32, part: &PartInfo) {
+fn append_part_line(playlist: &mut String, segment_id: u64, part: &PartInfo) {
     playlist.push_str("#EXT-X-PART:DURATION=");
     push_seconds(playlist, part.duration_us);
     if let Some(byte_range) = part.byte_range {
@@ -720,17 +757,20 @@ fn append_rendition_report(playlist: &mut String, report: &RenditionReport) {
 
     if let Some(last_msn) = report.last_msn {
         let _ = write!(playlist, ",LAST-MSN={last_msn}");
-    }
-    if let Some(last_part) = report.last_part {
-        let _ = write!(playlist, ",LAST-PART={last_part}");
+        if let Some(last_part) = report.last_part {
+            let _ = write!(playlist, ",LAST-PART={last_part}");
+        }
     }
     playlist.push('\n');
 }
 
-fn valid_quoted_string_value(value: &str) -> bool {
-    !value
-        .bytes()
-        .any(|byte| matches!(byte, b'"' | b'\n' | b'\r'))
+fn valid_relative_rendition_uri(value: &str) -> bool {
+    !value.is_empty()
+        && !value.contains("://")
+        && !value.starts_with('#')
+        && !value
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '"' | '\\'))
 }
 
 #[cfg(test)]
@@ -994,9 +1034,9 @@ mod tests {
                 if !parts.is_empty() {
                     let sum: u64 = parts.iter().map(|(duration, _)| duration).sum();
                     assert_eq!(sum, duration, "parts of s{uri} do not sum to EXTINF");
-                    for (index, (duration, independent)) in parts.iter().enumerate() {
+                    for (index, (duration, _independent)) in parts.iter().enumerate() {
                         let last = index + 1 == parts.len();
-                        if !independent && !last {
+                        if !last {
                             assert!(duration * 100 >= part_target * 85, "short part in s{uri}");
                         }
                     }
