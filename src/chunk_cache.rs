@@ -3,7 +3,7 @@ use crate::{CacheError, Options};
 use bytes::Bytes;
 use std::collections::HashMap;
 use std::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock, Weak};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock, Weak};
 use tokio::sync::{Notify, RwLock};
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -293,6 +293,22 @@ enum OlderId {
     Replace,
 }
 
+/// What [`ChunkCache::add_remote_by_epoch_for_handle`] did with a part.
+#[cfg_attr(not(feature = "mesh"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RemoteWrite {
+    /// Stored.
+    Written,
+    /// The slot holds the same bytes under the same id; nothing was written.
+    Duplicate,
+    /// The slot holds other bytes under the same id and epoch: the first
+    /// copy stays.
+    Conflict,
+    /// The part is of an older epoch than the slot's, or an older id of the
+    /// same epoch: refused.
+    Stale,
+}
+
 pub struct ChunkCache {
     buffer: Vec<RwLock<ChunkSlot>>,
     slot_tags: Vec<SlotTag>,
@@ -306,6 +322,16 @@ pub struct ChunkCache {
     published: Notify,
     /// Told which stream advanced, before `published` is signalled.
     publication_sets: StdRwLock<Vec<Weak<PublishedStreams>>>,
+    /// Payload bytes the slots hold now, hidden streams' included: the
+    /// cache's resident media, kept as slots are written and cleared.
+    held_bytes: AtomicU64,
+    /// The oldest source epoch each stream still takes
+    /// ([`Self::raise_epoch_floor`]), by stream id: it outlives the stream's
+    /// index, so that a late copy of a replaced session is refused whatever
+    /// slot it lands on, the new session's empty ones included.
+    epoch_floors: StdRwLock<HashMap<u64, u64>>,
+    /// Reads a part's source epoch from its bytes ([`Self::set_epoch_reader`]).
+    epoch_reader: OnceLock<fn(&[u8]) -> Option<u64>>,
     pub options: Options,
 }
 
@@ -346,6 +372,9 @@ impl ChunkCache {
                 .collect(),
             published: Notify::new(),
             publication_sets: StdRwLock::new(Vec::new()),
+            held_bytes: AtomicU64::new(0),
+            epoch_floors: StdRwLock::new(HashMap::new()),
+            epoch_reader: OnceLock::new(),
             options,
         })
     }
@@ -520,6 +549,77 @@ impl ChunkCache {
             }
         }
         count
+    }
+
+    /// Store a part received from a mesh peer, judged against the part that
+    /// occupies its physical slot by the epoch that `epoch` reads from the
+    /// bytes of each (the session of the origin that made it). With both
+    /// epochs known: an older epoch is refused (`Stale`); the same epoch
+    /// keeps the first copy of an id (`Conflict`) and refuses an older id
+    /// (`Stale`); a newer epoch replaces. When either epoch is unknown the
+    /// write is that of [`Self::add_remote_for_handle`]. The same bytes
+    /// under the same id are not written again (`Duplicate`).
+    #[cfg_attr(not(feature = "mesh"), allow(dead_code))]
+    pub(crate) async fn add_remote_by_epoch_for_handle(
+        &self,
+        handle: StreamHandle,
+        id: usize,
+        data_bytes: Bytes,
+        epoch: fn(&[u8]) -> Option<u64>,
+        mark_remote: bool,
+    ) -> Result<RemoteWrite, &'static str> {
+        self.validate_payload(&data_bytes)?;
+        let idx = self.slot_index(handle.index(), id)?;
+        let hash = xxh3_64(&data_bytes);
+        let mut slot = self.buffer[idx].write().await;
+        let (outcome, advanced) = self
+            .registry
+            .with_validated(handle.0, || {
+                if self.below_epoch_floor(handle.stream_id(), &data_bytes) {
+                    return (RemoteWrite::Stale, false);
+                }
+                let stored = slot.id.filter(|_| slot.generation == handle.generation());
+                let outcome = match stored {
+                    Some(stored) if stored == id && slot.bytes == data_bytes => {
+                        RemoteWrite::Duplicate
+                    }
+                    Some(stored) => match (epoch(&data_bytes), epoch(&slot.bytes)) {
+                        (Some(new), Some(old)) if new < old => RemoteWrite::Stale,
+                        (Some(new), Some(old)) if new == old && stored == id => {
+                            RemoteWrite::Conflict
+                        }
+                        (Some(new), Some(old)) if new == old && stored > id => RemoteWrite::Stale,
+                        _ => RemoteWrite::Written,
+                    },
+                    None => RemoteWrite::Written,
+                };
+                if outcome != RemoteWrite::Written {
+                    return (outcome, false);
+                }
+                self.store_slot(
+                    idx,
+                    &mut slot,
+                    id,
+                    handle.generation(),
+                    hash,
+                    data_bytes,
+                    mark_remote,
+                );
+                (
+                    outcome,
+                    self.update_state_after_slot(handle.index(), id, true, true),
+                )
+            })
+            .ok_or("Stale stream handle")?;
+        drop(slot);
+        if outcome == RemoteWrite::Written {
+            if advanced {
+                self.signal_publication(handle.index());
+            }
+            self.notify_exact_part_waiters(handle.stream_id(), id);
+            self.notify_stream_update(handle.index());
+        }
+        Ok(outcome)
     }
 
     async fn write_for_handle(
@@ -1033,6 +1133,27 @@ impl ChunkCache {
         }
     }
 
+    /// Remove a stream as [`Self::zero_stream_id`] does, at once and without
+    /// waiting on a slot, and return the removed generation, whose bytes the
+    /// caller then gives back with [`Self::release_hidden`] off its own path.
+    /// The bytes of a hidden stream otherwise stay until the index's ring is
+    /// overwritten: the free indices are taken in turn, so a 4K stream that
+    /// changes epoch leaves its window behind once per index (cmpd7: every
+    /// 40 s step of the sweep left 0.15-0.9 GB, until the node was killed).
+    pub fn hide_stream_id(&self, stream_id: u64) -> Option<StreamHandle> {
+        self.registry
+            .remove_stream(stream_id, |index, generation| {
+                self.reset_index_state(index, generation);
+            })
+            .map(StreamHandle)
+    }
+
+    /// Give back the bytes of a generation that [`Self::hide_stream_id`]
+    /// removed. A stream that took the index since keeps what it wrote.
+    pub async fn release_hidden(&self, hidden: StreamHandle) {
+        self.release_slots_of(hidden.0).await;
+    }
+
     /// Remove a stream. Its parts and initialization are hidden at once and
     /// the index becomes free; the bytes stay until overwritten (see
     /// [`Self::release_stream_id`]).
@@ -1349,6 +1470,7 @@ impl ChunkCache {
         slot.id = Some(id);
         slot.generation = generation;
         slot.hash = hash;
+        self.account(slot.bytes.len(), bytes.len());
         slot.bytes = bytes;
     }
 
@@ -1356,7 +1478,73 @@ impl ChunkCache {
         self.slot_tags[idx].clear();
         slot.id = None;
         slot.hash = 0;
+        self.account(slot.bytes.len(), 0);
         slot.bytes = Bytes::new();
+    }
+
+    fn account(&self, removed: usize, added: usize) {
+        if added >= removed {
+            self.held_bytes
+                .fetch_add((added - removed) as u64, Ordering::Relaxed);
+        } else {
+            self.held_bytes
+                .fetch_sub((removed - added) as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// How the cache reads a part's source epoch from its bytes, for the
+    /// epoch floors. Set once (the first call wins); without it no part is
+    /// judged by a floor.
+    pub fn set_epoch_reader(&self, epoch: fn(&[u8]) -> Option<u64>) {
+        let _ = self.epoch_reader.set(epoch);
+    }
+
+    /// From now on refuse every part of `stream_id` whose source epoch is
+    /// older than `epoch`, at every write (mesh copies, local commits), into
+    /// any slot, whatever stream generation holds the id: a stream that
+    /// starts a new session raises its floor BEFORE it hides the old
+    /// session's slots, so that a late copy of the old session can neither
+    /// land in the old slots between the hide and their release nor in the
+    /// new session's (stuck4k: such copies lifted the watermark, blocked the
+    /// new session's own parts at those numbers and were served to LL-HLS
+    /// readers). A floor never goes down. Parts whose epoch cannot be read
+    /// are not judged.
+    pub fn raise_epoch_floor(&self, stream_id: u64, epoch: u64) {
+        let mut floors = self
+            .epoch_floors
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let floor = floors.entry(stream_id).or_insert(epoch);
+        *floor = (*floor).max(epoch);
+    }
+
+    /// The floor of a stream, if one was raised.
+    pub fn epoch_floor(&self, stream_id: u64) -> Option<u64> {
+        self.epoch_floors
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&stream_id)
+            .copied()
+    }
+
+    /// Whether a part of `stream_id` is of an epoch older than the stream's
+    /// floor. Called under the slot's lock and the index's owner read lock,
+    /// which the hide of a stream waits for.
+    fn below_epoch_floor(&self, stream_id: u64, bytes: &[u8]) -> bool {
+        let Some(reader) = self.epoch_reader.get() else {
+            return false;
+        };
+        let Some(floor) = self.epoch_floor(stream_id) else {
+            return false;
+        };
+        reader(bytes).is_some_and(|epoch| epoch < floor)
+    }
+
+    /// Payload bytes that the slots hold now, those of hidden streams
+    /// ([`Self::zero_stream_id`], [`Self::hide_stream_id`]) included. Kept
+    /// as slots are written and cleared: no scan.
+    pub fn held_bytes(&self) -> u64 {
+        self.held_bytes.load(Ordering::Relaxed)
     }
 
     /// Returns whether the watermark advanced.
@@ -1374,6 +1562,9 @@ impl ChunkCache {
         let mut slot = self.buffer[idx].write().await;
         self.registry
             .with_validated(handle.0, || {
+                if self.below_epoch_floor(handle.stream_id(), &data) {
+                    return Err("Part of a replaced source epoch");
+                }
                 if older == OlderId::Reject
                     && slot.generation == handle.generation()
                     && slot.id.is_some_and(|stored| stored > id)
@@ -1453,7 +1644,11 @@ impl ChunkCache {
         let mut slot = self.buffer[idx].write().await;
         self.registry
             .with_validated(handle.0, || {
-                let result = if slot.id == Some(id) && slot.generation == handle.generation() {
+                // A part of a replaced session takes no slot (as a newer
+                // ring position would not let it).
+                let result = if self.below_epoch_floor(handle.stream_id(), &data) {
+                    PutIfAbsentResult::Superseded
+                } else if slot.id == Some(id) && slot.generation == handle.generation() {
                     if slot.hash == hash && slot.bytes == data {
                         PutIfAbsentResult::AlreadyPresent
                     } else {
@@ -1966,6 +2161,206 @@ mod tests {
         assert_eq!(cache.last_for_handle(handle), Some(7));
     }
 
+    /// A PL1: a mesh write judged by the origin's epoch. The first copy of
+    /// an id stays; an older id of the epoch, or an older epoch, is refused
+    /// and leaves the slot, the watermark and the readers alone; a newer
+    /// epoch replaces, and a part whose epoch is unknown is written as by
+    /// `add_remote_for_handle`.
+    /// stuck4k, integration 5: a stream that starts a new session raises
+    /// its epoch floor and hides the old session; late copies of the old
+    /// session, in any order and on any write path, before or after the
+    /// restart, leave only the new session's bytes in the cache, never lift
+    /// its watermark, and never block the new session's parts at the same
+    /// numbers.
+    #[tokio::test]
+    async fn two_sessions_written_in_any_order_leave_only_the_newer_one() {
+        fn epoch(bytes: &[u8]) -> Option<u64> {
+            bytes.first().filter(|epoch| **epoch != 0).map(|epoch| u64::from(*epoch))
+        }
+        let part = |epoch: u8, id: usize| Bytes::from(vec![epoch, id as u8, 7, 7]);
+        const STREAM: u64 = 13;
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..300 {
+            let cache = ChunkCache::new(Options {
+                num_playlists: 2,
+                max_segments: 1,
+                max_parts_per_segment: 64,
+                ..Options::default()
+            });
+            cache.set_epoch_reader(epoch);
+            // The old session's late copies (20..40) and the new one's own
+            // parts (0..30), overlapping at 20..30; the restart comes at a
+            // random place among the old copies, the new parts after it.
+            let mut old: Vec<usize> = (20..40).collect();
+            for index in (1..old.len()).rev() {
+                old.swap(index, (next() % (index as u64 + 1)) as usize);
+            }
+            let restart_at = (next() % (old.len() as u64 + 1)) as usize;
+            let mut after: Vec<(u8, usize)> = old[restart_at..].iter().map(|id| (1, *id)).collect();
+            after.extend((0..30).map(|id| (2, id)));
+            for index in (1..after.len()).rev() {
+                after.swap(index, (next() % (index as u64 + 1)) as usize);
+            }
+            let write = |epoch_of: u8, id: usize, path: u64| {
+                let cache = &cache;
+                async move {
+                    let bytes = part(epoch_of, id);
+                    match path {
+                        0 => {
+                            let handle = cache.resolve_or_create_stream(STREAM).await;
+                            let _ = cache
+                                .add_remote_by_epoch_for_handle(handle, id, bytes, epoch, true)
+                                .await;
+                        }
+                        1 => {
+                            let _ = cache.put_if_absent_for_stream_id(STREAM, id, bytes).await;
+                        }
+                        _ => {
+                            let _ = cache.add_for_stream_id(STREAM, id, bytes).await;
+                        }
+                    }
+                }
+            };
+            cache.resolve_or_create_stream(STREAM).await;
+            for id in &old[..restart_at] {
+                write(1, *id, next() % 3).await;
+            }
+            // The new session: the floor first, then the hide, the bytes
+            // given back off the path.
+            cache.raise_epoch_floor(STREAM, 2);
+            let hidden = cache.hide_stream_id(STREAM);
+            for (epoch_of, id) in &after {
+                write(*epoch_of, *id, next() % 3).await;
+            }
+            if let Some(hidden) = hidden {
+                cache.release_hidden(hidden).await;
+            }
+            for id in 0..40 {
+                let held = cache.get_for_stream_id(STREAM, id).await.map(|(bytes, _)| bytes);
+                if id < 30 {
+                    assert_eq!(held, Some(part(2, id)), "round {round}, part {id}");
+                } else {
+                    assert_eq!(held, None, "round {round}, part {id}");
+                }
+            }
+            let handle = cache.resolve_stream(STREAM).unwrap();
+            assert_eq!(cache.last_for_handle(handle), Some(29), "round {round}");
+            assert_eq!(cache.held_bytes(), 30 * 4, "round {round}");
+        }
+    }
+
+    /// The floor holds against a writer racing the restart: whatever the
+    /// interleaving, no old-session part survives the release.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_late_copy_racing_the_restart_never_survives_it() {
+        fn epoch(bytes: &[u8]) -> Option<u64> {
+            bytes.first().filter(|epoch| **epoch != 0).map(|epoch| u64::from(*epoch))
+        }
+        for round in 0..50 {
+            let cache = Arc::new(ChunkCache::new(Options {
+                num_playlists: 2,
+                max_segments: 1,
+                max_parts_per_segment: 64,
+                ..Options::default()
+            }));
+            cache.set_epoch_reader(epoch);
+            cache.resolve_or_create_stream(13).await;
+            let writer = {
+                let cache = Arc::clone(&cache);
+                tokio::spawn(async move {
+                    for pass in 0..20 {
+                        for id in 0..64 {
+                            let handle = cache.resolve_or_create_stream(13).await;
+                            let bytes = Bytes::from(vec![1, id as u8, pass]);
+                            let _ = cache
+                                .add_remote_by_epoch_for_handle(handle, id, bytes, epoch, true)
+                                .await;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+            };
+            tokio::task::yield_now().await;
+            cache.raise_epoch_floor(13, 2);
+            let hidden = cache.hide_stream_id(13);
+            if let Some(hidden) = hidden {
+                cache.release_hidden(hidden).await;
+            }
+            writer.await.unwrap();
+            for id in 0..64 {
+                let held = cache.get_for_stream_id(13, id).await;
+                assert!(held.is_none(), "round {round}: part {id} of the old session kept");
+            }
+            assert_eq!(cache.held_bytes(), 0, "round {round}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_remote_write_by_epoch_keeps_the_first_copy_and_refuses_the_stale() {
+        fn epoch(bytes: &[u8]) -> Option<u64> {
+            bytes.first().filter(|epoch| **epoch != 0).map(|epoch| u64::from(*epoch))
+        }
+        let part = |epoch: u8, fill: u8| Bytes::from(vec![epoch, fill, fill, fill]);
+        let cache = ChunkCache::new(Options {
+            num_playlists: 1,
+            max_segments: 1,
+            max_parts_per_segment: 4,
+            ..Options::default()
+        });
+        let handle = cache.resolve_or_create_stream(13).await;
+        let write = |id: usize, bytes: Bytes| {
+            let cache = &cache;
+            async move {
+                cache
+                    .add_remote_by_epoch_for_handle(handle, id, bytes, epoch, true)
+                    .await
+                    .unwrap()
+            }
+        };
+        let held = |id: usize| {
+            let cache = &cache;
+            async move { cache.get_for_handle(handle, id).await.map(|(bytes, _)| bytes) }
+        };
+        assert_eq!(write(5, part(2, 1)).await, RemoteWrite::Written);
+        assert_eq!(cache.last_for_handle(handle), Some(5));
+        assert_eq!(write(5, part(2, 1)).await, RemoteWrite::Duplicate);
+
+        let notified = cache.publication_notify().notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let version = cache.version_for_handle(handle);
+        // The same id and epoch, other bytes: the first copy stays.
+        assert_eq!(write(5, part(2, 9)).await, RemoteWrite::Conflict);
+        // An older id of the epoch in the same physical slot.
+        assert_eq!(write(1, part(2, 1)).await, RemoteWrite::Stale);
+        // An older epoch, under the same id and under a newer one.
+        assert_eq!(write(5, part(1, 1)).await, RemoteWrite::Stale);
+        assert_eq!(write(9, part(1, 1)).await, RemoteWrite::Stale);
+        assert_eq!(held(5).await, Some(part(2, 1)));
+        assert_eq!(cache.last_for_handle(handle), Some(5));
+        assert_eq!(cache.version_for_handle(handle), version);
+        assert!(!fired(&mut notified), "a refused part wakes no one");
+
+        // A newer id of the epoch takes the slot, as does a newer epoch with
+        // an older id (an origin that restarted and numbers from the start).
+        assert_eq!(write(9, part(2, 2)).await, RemoteWrite::Written);
+        assert_eq!(held(9).await, Some(part(2, 2)));
+        assert_eq!(write(1, part(3, 3)).await, RemoteWrite::Written);
+        assert_eq!(held(1).await, Some(part(3, 3)));
+        assert_eq!(write(1, part(3, 4)).await, RemoteWrite::Conflict);
+        // An unknown epoch on either side: the part from a parent replaces.
+        assert_eq!(write(1, part(0, 5)).await, RemoteWrite::Written);
+        assert_eq!(held(1).await, Some(part(0, 5)));
+        assert_eq!(write(1, part(3, 6)).await, RemoteWrite::Written);
+        assert_eq!(held(1).await, Some(part(3, 6)));
+    }
+
     #[tokio::test]
     async fn payload_memory_plateaus_after_ring_rotations() {
         let cache = ChunkCache::new(Options {
@@ -2156,6 +2551,47 @@ mod tests {
             cache.get_for_stream_id(2, 0).await.unwrap().0,
             Bytes::from_static(b"second")
         );
+    }
+
+    #[tokio::test]
+    async fn a_hidden_stream_gives_its_bytes_back_and_the_held_bytes_follow() {
+        let options = Options {
+            num_playlists: 4,
+            max_segments: 1,
+            max_parts_per_segment: 8,
+            buffer_size_kb: 64,
+            ..Options::default()
+        };
+        let cache = ChunkCache::new(options);
+        // A new epoch of a stream takes the next free index, so the old one's
+        // bytes are not overwritten by the new epoch.
+        for id in 0..8 {
+            cache
+                .add_for_stream_id(9, id, Bytes::from(vec![1_u8; 1000]))
+                .await
+                .unwrap();
+        }
+        assert_eq!(cache.held_bytes(), 8_000);
+        // Overwriting a slot replaces its bytes in the count.
+        cache
+            .add_for_stream_id(9, 8, Bytes::from(vec![1_u8; 10]))
+            .await
+            .unwrap();
+        assert_eq!(cache.held_bytes(), 7_010);
+        let hidden = cache.hide_stream_id(9).expect("stream 9 existed");
+        assert!(cache.get_for_stream_id(9, 8).await.is_none());
+        assert_eq!(cache.held_bytes(), 7_010, "hidden, not yet given back");
+        // The new epoch writes into another index.
+        cache
+            .add_for_stream_id(9, 0, Bytes::from(vec![2_u8; 500]))
+            .await
+            .unwrap();
+        assert_ne!(cache.resolve_stream(9).unwrap().index(), hidden.index());
+        cache.release_hidden(hidden).await;
+        assert_eq!(cache.held_bytes(), 500);
+        assert_eq!(cache.memory_stats().await.chunk_bytes, 500);
+        cache.clear_for_stream_id(9, 0).await;
+        assert_eq!(cache.held_bytes(), 0);
     }
 
     #[tokio::test]
