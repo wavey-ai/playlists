@@ -95,6 +95,65 @@ pub fn decode_tail_bundle_stream_frame(
     Ok(Some(buffered.split_to(bundle_len).freeze()))
 }
 
+/// Zero-copy vectored encoder for a persistent tail-bundle stream frame.
+///
+/// Produces the exact same wire bytes as
+/// `encode_tail_bundle_stream_frame(encode_tail_bundle(entries)?)?` without
+/// copying any entry media payloads: header bytes are packed into a single
+/// small header buffer and each entry's `Bytes` payload is cloned by refcount.
+pub fn encode_tail_bundle_stream_chunks(
+    entries: &[TailBundleEntry],
+) -> Result<Vec<Bytes>, TailBundleError> {
+    validate_entry_count(entries.len())?;
+    let mut streams = HashSet::with_capacity(entries.len());
+    let mut payload_bytes = 0_usize;
+    for entry in entries {
+        validate_entry(entry, &mut streams)?;
+        payload_bytes = payload_bytes
+            .checked_add(entry.payload.len())
+            .ok_or(TailBundleError::LengthOverflow)?;
+        if payload_bytes > MAX_TAIL_BUNDLE_PAYLOAD_BYTES {
+            return Err(TailBundleError::PayloadTooLarge);
+        }
+    }
+
+    let header_bytes = ENTRY_HEADER_BYTES
+        .checked_mul(entries.len())
+        .and_then(|length| length.checked_add(BUNDLE_HEADER_BYTES))
+        .ok_or(TailBundleError::LengthOverflow)?;
+    let bundle_len = header_bytes
+        .checked_add(payload_bytes)
+        .ok_or(TailBundleError::LengthOverflow)?;
+    if bundle_len == 0 || bundle_len > MAX_TAIL_BUNDLE_ENCODED_BYTES {
+        return Err(TailBundleError::InvalidFrameLength);
+    }
+    let bundle_len_u32 = u32::try_from(bundle_len).map_err(|_| TailBundleError::LengthOverflow)?;
+    let entry_count = u16::try_from(entries.len()).map_err(|_| TailBundleError::TooManyEntries)?;
+
+    let mut headers = BytesMut::with_capacity(STREAM_FRAME_HEADER_BYTES + header_bytes);
+    let mut chunks = Vec::with_capacity(entries.len() * 2);
+
+    // Pack the 4-byte stream frame prefix + 8-byte bundle header with entry 0's header.
+    headers.put_u32(bundle_len_u32);
+    headers.extend_from_slice(&TAIL_BUNDLE_MAGIC);
+    headers.put_u16(entry_count);
+    headers.put_u16(0);
+
+    for entry in entries {
+        let payload_len =
+            u32::try_from(entry.payload.len()).map_err(|_| TailBundleError::PayloadTooLarge)?;
+        headers.put_u64(entry.stream_id);
+        headers.put_u64(entry.start_sequence);
+        headers.put_u64(entry.end_sequence);
+        headers.put_u64(entry.available_unix_us.unwrap_or(0));
+        headers.put_u32(payload_len);
+        chunks.push(headers.split().freeze());
+        chunks.push(entry.payload.clone());
+    }
+
+    Ok(chunks)
+}
+
 pub fn encode_tail_bundle(entries: &[TailBundleEntry]) -> Result<Bytes, TailBundleError> {
     validate_entry_count(entries.len())?;
     let mut streams = HashSet::with_capacity(entries.len());
@@ -377,5 +436,49 @@ mod tests {
             encode_tail_bundle(&[empty_payload]),
             Err(TailBundleError::EmptyPayload)
         );
+    }
+
+    #[test]
+    fn vectored_stream_chunks_match_framed_wire_bytes_zero_copy() {
+        let payload_a = Bytes::from(vec![0xaa; 1024]);
+        let payload_b = Bytes::from(vec![0xbb; 2048]);
+        let ptr_a = payload_a.as_ptr();
+        let ptr_b = payload_b.as_ptr();
+        let entries = vec![
+            TailBundleEntry {
+                stream_id: 101,
+                start_sequence: 10,
+                end_sequence: 11,
+                available_unix_us: Some(1_700_000_000_000_000),
+                payload: payload_a,
+            },
+            TailBundleEntry {
+                stream_id: 102,
+                start_sequence: 20,
+                end_sequence: 20,
+                available_unix_us: None,
+                payload: payload_b,
+            },
+        ];
+
+        let chunks = encode_tail_bundle_stream_chunks(&entries).unwrap();
+        assert_eq!(chunks.len(), 4);
+        // Media payload chunks must share the exact underlying buffer (zero copy).
+        assert_eq!(chunks[1].as_ptr(), ptr_a);
+        assert_eq!(chunks[3].as_ptr(), ptr_b);
+
+        let expected =
+            encode_tail_bundle_stream_frame(encode_tail_bundle(&entries).unwrap()).unwrap();
+        let mut combined = BytesMut::new();
+        for chunk in chunks {
+            combined.extend_from_slice(&chunk);
+        }
+        assert_eq!(combined.as_ref(), expected.as_ref());
+
+        let bundle = decode_tail_bundle_stream_frame(&mut combined)
+            .unwrap()
+            .unwrap();
+        assert!(combined.is_empty());
+        assert_eq!(decode_tail_bundle(bundle).unwrap(), entries);
     }
 }

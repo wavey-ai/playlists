@@ -10,6 +10,9 @@ use xxhash_rust::xxh3::xxh3_64;
 /// `last` of a stream with no published part, and the tag of an empty slot.
 const EMPTY_ID: usize = usize::MAX;
 const MAX_EXACT_PART_WAITERS: usize = 65_536;
+/// Maximum number of stream epoch floors retained in [`ChunkCache`] before
+/// pruning retired stream IDs no longer active in `self.registry` (`[P0-07]`).
+pub const MAX_EPOCH_FLOORS: usize = 65_536;
 const EXACT_PART_WAITER_SHARDS: usize = 64;
 const MAX_EXACT_PART_WAITERS_PER_SHARD: usize =
     MAX_EXACT_PART_WAITERS.div_ceil(EXACT_PART_WAITER_SHARDS);
@@ -1514,8 +1517,33 @@ impl ChunkCache {
             .epoch_floors
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !floors.contains_key(&stream_id) && floors.len() >= MAX_EPOCH_FLOORS {
+            // Prune stale floors for retired/ephemeral streams not currently in
+            // the stream registry so long soak runs cannot leak unbounded memory.
+            floors.retain(|&id, _| self.registry.resolve(id).is_some());
+            if floors.len() >= MAX_EPOCH_FLOORS {
+                let excess = floors.len() - MAX_EPOCH_FLOORS + 1;
+                let evict_ids: Vec<u64> = floors
+                    .keys()
+                    .copied()
+                    .filter(|&id| id != stream_id)
+                    .take(excess)
+                    .collect();
+                for id in evict_ids {
+                    floors.remove(&id);
+                }
+            }
+        }
         let floor = floors.entry(stream_id).or_insert(epoch);
         *floor = (*floor).max(epoch);
+    }
+
+    /// Number of stream epoch floors currently retained.
+    pub fn epoch_floor_count(&self) -> usize {
+        self.epoch_floors
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     /// The floor of a stream, if one was raised.
@@ -3708,5 +3736,36 @@ mod tests {
                 .load(Ordering::Acquire),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn epoch_floors_prunes_retired_streams_at_cap_while_keeping_active() {
+        let cache = ChunkCache::new(Options {
+            num_playlists: 4,
+            max_segments: 2,
+            max_parts_per_segment: 4,
+            ..Options::default()
+        });
+        let active_stream_id = 42_000_u64;
+        cache
+            .add_for_stream_id(active_stream_id, 0, Bytes::from_static(b"live"))
+            .await
+            .unwrap();
+        cache.raise_epoch_floor(active_stream_id, 777);
+
+        // Fill up to MAX_EPOCH_FLOORS with retired/ephemeral stream IDs.
+        for i in 1..(MAX_EPOCH_FLOORS as u64) {
+            let sid = 1_000_000 + i;
+            cache.raise_epoch_floor(sid, i);
+        }
+        assert_eq!(cache.epoch_floor_count(), MAX_EPOCH_FLOORS);
+
+        // Inserting one more ephemeral stream triggers pruning of stale IDs not in registry.
+        let newest = 9_999_999_u64;
+        cache.raise_epoch_floor(newest, 999);
+        assert_eq!(cache.epoch_floor_count(), 2);
+        assert_eq!(cache.epoch_floor(active_stream_id), Some(777));
+        assert_eq!(cache.epoch_floor(newest), Some(999));
+        assert_eq!(cache.epoch_floor(1_000_001), None);
     }
 }

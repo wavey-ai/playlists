@@ -728,6 +728,44 @@ impl CompactSender {
         CompactDecision::Slim(slim)
     }
 
+    /// Fast-path decision for a pre-validated [`MediaObject`] without requiring
+    /// the caller to encode the full canonical `MOBJ` envelope first.
+    ///
+    /// Returns [`CompactDecision::Whole`] whenever the descriptor is new,
+    /// changed, or due for periodic refresh, and [`CompactDecision::Slim`]
+    /// directly from [`encode_slim`] otherwise without paying for redundant
+    /// `media_object::encode` + `expand_slim` + SHA-256 verification.
+    pub fn decide_fast(&mut self, object: &MediaObject, now_us: u64) -> CompactDecision {
+        let Some(id) = descriptor_id(object) else {
+            self.counts.ineligible += 1;
+            return CompactDecision::Whole;
+        };
+        let stream = object.key().stream();
+        let due = match self.streams.get(stream) {
+            Some(sent) => {
+                sent.id != id || now_us.saturating_sub(sent.whole_at_us) >= self.whole_every_us
+            }
+            None => true,
+        };
+        if due {
+            self.streams.insert(
+                stream.to_owned(),
+                SentDescriptor {
+                    id,
+                    whole_at_us: now_us,
+                },
+            );
+            self.counts.whole += 1;
+            return CompactDecision::Whole;
+        }
+        let Some(slim) = encode_slim(id, object) else {
+            self.counts.ineligible += 1;
+            return CompactDecision::Whole;
+        };
+        self.counts.slim += 1;
+        CompactDecision::Slim(slim)
+    }
+
     /// Forget a stream (it ended): its next part goes whole.
     pub fn forget(&mut self, stream: &str) {
         self.streams.remove(stream);
